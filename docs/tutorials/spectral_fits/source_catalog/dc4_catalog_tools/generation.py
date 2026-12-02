@@ -9,6 +9,8 @@ import gzip
 import hashlib
 from pathlib import Path
 import re
+import shutil
+import tempfile
 
 import astropy.units as u
 from astropy.io import fits
@@ -25,7 +27,8 @@ from cosipy.threeml.custom_functions import GalpropHealpixModel, SpecFromFits
 from .megalib import megalib_map_to_galprop_fits
 
 __all__ = ["load_source_catalog", "write_spectral_template",
-           "create_dc4_source_catalog", "time_average_factor",
+           "create_dc4_source_catalog", "create_quiescent_catalog", "time_average_factor",
+           "LC_FIXED_SOURCE_DEFINITIONS", "LC_FIXED_FLUX_CONVENTIONS",
            ]
 
 CATALOG_FORMAT_VERSION = "1.0"
@@ -89,6 +92,22 @@ DC4_SOURCE_DEFINITIONS = {
     'm31_511': ('DC3', 'M31_Gaussian_511'),
     'virgo_511': ('DC3', 'Virgo_Gaussian_511'),
 }
+
+# Match the nine rerun event files in LC_bug_fits_files. Every other source
+# keeps its DC3/DC4 definition: this is not a switch to the whole DC5 sky.
+LC_FIXED_SOURCE_DEFINITIONS = dict(DC4_SOURCE_DEFINITIONS)
+for _name in (
+    'four_c_21p35_noflare', 'four_c_21p35_flare',
+    'three_c_454p3_low', 'three_c_454p3_high', 'maxi_j1820', 'psr_b1259',
+    'co_nova_continuum', 'co_nova_511kev', 'co_nova_478kev',
+):
+    LC_FIXED_SOURCE_DEFINITIONS[_name] = ('DC5', DC4_SOURCE_DEFINITIONS[_name][1])
+
+# MAXI J1348 has no DC5 definition and its old simulation is retained. Its
+# DC3 Flux is documented as the on-state flux, not the three-month mean.
+# Convert it using the original 0/1 light curve; do not fit it to event counts.
+LC_FIXED_FLUX_CONVENTIONS = {'maxi_j1348': 'on_state'}
+
 STATE_GROUPS = {
     "four_c_21p35": ("four_c_21p35_noflare", "four_c_21p35_flare"),
     "three_c_454p3": ("three_c_454p3_low", "three_c_454p3_high"),
@@ -273,13 +292,78 @@ def _plain(value):
     return value
 
 
-def create_dc4_source_catalog(source_library, output_directory, start, stop, *,
-                              overwrite=False):
+def create_quiescent_catalog(full_catalog, source_library, start, stop, *, overwrite=False,
+                             source_definitions=None):
+    """Keep the same sources, replacing the two combined AGN spectra by quiet states.
+
+    Only creation reads cosi-sim. The original catalog/assets are not changed.
+    The output is ordinary YAML plus two additional two-column FITS models.
+    Fluxes come from the source definitions and full-observation LC averages,
+    never from the observed event counts.
+    """
+    from cosipy.response.integrals import integral_sample_segments
+
+    full_catalog = Path(full_catalog).resolve()
+    source_library = Path(source_library)
+    original = yaml.safe_load(full_catalog.read_text())
+    output = yaml.safe_load(full_catalog.read_text())
+    destination = full_catalog.with_name('dc4_catalog_quiescent.yaml')
+    if destination.exists() and not overwrite:
+        raise FileExistsError(destination)
+    diagnostics = []
+    definitions = (LC_FIXED_SOURCE_DEFINITIONS if source_definitions is None
+                   else source_definitions)
+    for name, state in {'four_c_21p35':'four_c_21p35_noflare',
+                        'three_c_454p3':'three_c_454p3_low'}.items():
+        challenge, stem = definitions[state]
+        matches = list((source_library/challenge/'sources').rglob(stem+'.source'))
+        if len(matches) != 1:
+            raise ValueError(f'Expected one definition for {state}: {matches}')
+        definition = matches[0]
+        blocks = _parse_source(definition)
+        if len(blocks) != 1 or blocks[0]['Spectrum'][0].lower() != 'file':
+            raise ValueError(f'Expected one tabulated quiescent component: {definition}')
+        block = blocks[0]
+        factor = 1.
+        if 'Lightcurve' in block:
+            _, repeats, filename = block['Lightcurve']
+            times, values = _read_dp_table(_asset(definition,filename))
+            factor = time_average_factor(times,values,start,stop,repeating=repeats.lower()=='true')
+        energy, values, interpolation = _read_dp_table(_asset(definition,block['Spectrum'][1]),spectral=True)
+        normalization = float(block['Flux'][0])*factor
+        values = values*(normalization/integral_sample_segments(energy,values,interpolation))
+        filename = _filename(name+'_quiescent_spec')
+        write_spectral_template(full_catalog.parent/filename,energy,values,overwrite=overwrite)
+        shape = SpecFromFits(fits_file=filename,interpolation=interpolation if normalization else 'LINLIN')
+        key = name+' (point source)'
+        position = original[key]['position']
+        polarization = block.get('Polarization')
+        polarization = (LinearPolarization(100.*float(polarization[-2]),float(polarization[-1]))
+                        if polarization else None)
+        source = PointSource(name,l=position['l']['value'],b=position['b']['value'],
+                             components=[SpectralComponent('main',shape,polarization)])
+        model = Model(source)
+        for parameter in model.parameters.values():
+            parameter.fix = True
+        output[key]['spectrum'] = _plain(model.to_dict_with_types()[key]['spectrum'])
+        diagnostics.append({'source':name,'retained state':state,'photon flux':normalization,
+                            'time factor':factor,'model file':filename})
+    assert set(output) == set(original)
+    destination.write_text(yaml.safe_dump(output,sort_keys=False))
+    return destination, diagnostics
+
+
+def _create_component_catalog(source_library, output_directory, start, stop, *,
+                              overwrite=False, source_definitions=None,
+                              flux_conventions=None):
     """Create the static 51-entry catalog and all model FITS in one flat folder.
 
     ``start``/``stop`` are Unix seconds delimiting the reference observation.
     The creator is the only step requiring cosi-sim. Returns (YAML path, rows),
-    where rows describe each original component's averaging and input files.
+    where rows describe each selected component's averaging and input files.
+    Defaults match the DC5 reruns plus the retained DC3/DC4 population. The
+    MAXI J1348 on-state amplitude is converted to an observation mean from its
+    original LC. Neither this conversion nor any other amplitude uses counts.
     Existing unrelated files are never deleted. Replacing an existing catalog
     requires ``overwrite=True``.
     """
@@ -291,7 +375,15 @@ def create_dc4_source_catalog(source_library, output_directory, start, stop, *,
     if catalog_path.exists() and not overwrite:
         raise FileExistsError(catalog_path)
     definitions, blocks = {}, {}
-    for key, (challenge, stem) in DC4_SOURCE_DEFINITIONS.items():
+    selected = (LC_FIXED_SOURCE_DEFINITIONS if source_definitions is None
+                else source_definitions)
+    conventions = (LC_FIXED_FLUX_CONVENTIONS if flux_conventions is None
+                   else flux_conventions)
+    if set(selected) != set(DC4_SOURCE_DEFINITIONS):
+        raise ValueError('Source-definition selection must retain the DC4 catalog population')
+    if set(conventions) - set(selected):
+        raise ValueError('Unknown source in flux conventions')
+    for key, (challenge, stem) in selected.items():
         matches = sorted((source_library / challenge / "sources").rglob(stem + ".source"))
         if len(matches) != 1:
             raise ValueError(f"Expected one {challenge}/{stem}.source; found {matches}")
@@ -310,7 +402,7 @@ def create_dc4_source_catalog(source_library, output_directory, start, stop, *,
     def temporal_factor(definition, block):
         lc = block.get("Lightcurve")
         if lc is None:
-            return 1., None, None
+            return 1., None, None, None, None
         if len(lc) != 3 or lc[0].lower() != "file" or lc[1].lower() not in ("true", "false"):
             raise ValueError(f"Unsupported light curve {lc} in {definition}")
         path = _asset(definition, lc[2])
@@ -318,7 +410,9 @@ def create_dc4_source_catalog(source_library, output_directory, start, stop, *,
         if cache_key not in profile_cache:
             t, y = _read_dp_table(path)
             factor = time_average_factor(t, y, start, stop, repeating=cache_key[1])
-            profile_cache[cache_key] = (factor, path.name, _fingerprint(path))
+            raw_mean = np.trapezoid(y, t) / (t[-1] - t[0])
+            profile_cache[cache_key] = (factor, path.name, _fingerprint(path),
+                                        raw_mean, float(y.max()))
         return profile_cache[cache_key]
 
     for key, members in groups.items():
@@ -340,7 +434,9 @@ def create_dc4_source_catalog(source_library, output_directory, start, stop, *,
             rows.append({"source": key, "component": "main", "time factor": 1.,
                          "light curve": "", "model file": destination.name,
                          "source sha256": _fingerprint(first_definition),
-                         "light curve sha256": ""})
+                         "light curve sha256": "",
+                         "source definition": str(first_definition.relative_to(source_library)),
+                         "flux convention": "spatial-energy intensity"})
             continue
 
         beam = first["Beam"]
@@ -350,9 +446,16 @@ def create_dc4_source_catalog(source_library, output_directory, start, stop, *,
         latitude, longitude = map(float, orientation[-2:])
         shapes, polarizations, names, tables = [], [], [], []
         for index, (definition, block) in enumerate(component_rows):
-            factor, lcname, lchash = temporal_factor(definition, block)
+            factor, lcname, lchash, raw_mean, raw_peak = temporal_factor(definition, block)
             spec = block["Spectrum"]
             flux = float(block["Flux"][0])
+            convention = conventions.get(key, 'mean')
+            if convention == 'on_state':
+                if raw_mean is None or not np.isclose(raw_peak, 1.):
+                    raise ValueError(f'On-state convention needs a unit-peak LC: {key}')
+                factor *= raw_mean
+            elif convention != 'mean':
+                raise ValueError(f'Unknown flux convention for {key}: {convention}')
             component = (crab_names[block["_name"]] if key == "crab" else
                          "main" if len(component_rows) == 1 else _safe_name(block["_name"]))
             pol = block.get("Polarization")
@@ -402,7 +505,10 @@ def create_dc4_source_catalog(source_library, output_directory, start, stop, *,
                          "model file": "combined spectrum" if key in STATE_GROUPS else
                          filename if spec[0].lower() == "file" else "analytic YAML",
                          "source sha256": _fingerprint(definition),
-                         "light curve sha256": lchash or ""})
+                         "light curve sha256": lchash or "",
+                         "source definition": str(definition.relative_to(source_library)),
+                         "flux convention": convention, "input .Flux": flux,
+                         "mean photon flux": flux * factor})
 
         if key in STATE_GROUPS:
             if len(tables) != 2 or any(s is not None for s in shapes):
@@ -475,4 +581,123 @@ def create_dc4_source_catalog(source_library, output_directory, start, stop, *,
     reloaded = load_source_catalog(catalog_path)
     if len(reloaded.sources) != 51 or reloaded.free_parameters:
         raise RuntimeError("Catalog round trip failed")
+    return catalog_path, rows
+
+
+def _model_asset_names(contents):
+    """Collect owned FITS references from a normal astromodels YAML mapping."""
+    names = set()
+    if isinstance(contents, dict):
+        for key, value in contents.items():
+            if key == '_fitsfile' and value:
+                names.add(Path(value).name)
+            elif key == 'fits_file' and isinstance(value, dict):
+                names.add(Path(value['value']).name)
+            else:
+                names.update(_model_asset_names(value))
+    elif isinstance(contents, list):
+        for value in contents:
+            names.update(_model_asset_names(value))
+    return names
+
+
+def create_dc4_source_catalog(source_library, output_directory, start, stop, *,
+                              overwrite=False, source_definitions=None,
+                              flux_conventions=None):
+    """Create the paper-grouped catalog: 44 sources, one model FITS per source.
+
+    Build and validate the component models in a temporary folder first. Sum
+    co-located spectra or full spatial-energy intensities following Table 7,
+    retaining all input amplitudes and narrow features. No counts are fitted,
+    and no detector response is generated. A pre-existing quiescent variant is
+    updated to the same grouping and shares the unchanged source files.
+
+    Only this creator's obsolete referenced assets are removed, and only after
+    replacement products validate. Other YAML catalogs protect their own assets.
+    Returns (catalog path, original component diagnostics with group/file names).
+    """
+    from .grouped_models import pack_paper_sources
+    from .source_groups import COMPONENT_TO_SOURCE
+    source_library = Path(source_library).resolve()
+    output_directory = Path(output_directory).resolve()
+    catalog_path = output_directory / 'dc4_catalog.yaml'
+    if catalog_path.exists() and not overwrite:
+        raise FileExistsError(catalog_path)
+    quiet_path = output_directory / 'dc4_catalog_quiescent.yaml'
+    owned_catalogs = [p for p in (catalog_path, quiet_path) if p.exists()]
+    previous_assets = set()
+    for path in owned_catalogs:
+        previous_assets.update(_model_asset_names(yaml.safe_load(path.read_text())))
+    # Older folders can retain these creator-owned files after the optional
+    # quiescent YAML was removed. Clean only the two explicit legacy products.
+    previous_assets.update(_filename(name + '_quiescent_spec') for name in STATE_GROUPS
+                           if (output_directory / _filename(name + '_quiescent_spec')).is_file())
+
+    with tempfile.TemporaryDirectory(prefix='dc4_grouped_catalog_') as temporary:
+        temporary = Path(temporary)
+        component_path, rows = _create_component_catalog(
+            source_library, temporary / 'components', start, stop,
+            source_definitions=source_definitions, flux_conventions=flux_conventions,
+        )
+        components = load_source_catalog(component_path)
+        packet = temporary / 'packet'
+        packet.mkdir()
+        grouped, diagnostics = pack_paper_sources(components, packet)
+        contents = _plain(grouped.to_dict_with_types())
+
+        def make_relative(node):
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    if key == '_fitsfile':
+                        node[key] = Path(value).name
+                    elif key == 'fits_file' and isinstance(value, dict):
+                        value['value'] = Path(value['value']).name
+                    else:
+                        make_relative(value)
+            elif isinstance(node, list):
+                for value in node:
+                    make_relative(value)
+        make_relative(contents)
+        staged_yaml = packet / catalog_path.name
+        staged_yaml.write_text(yaml.safe_dump(contents, sort_keys=False))
+        if quiet_path.exists():
+            create_quiescent_catalog(staged_yaml, source_library, start, stop,
+                                     source_definitions=source_definitions)
+
+        for path in packet.glob('*.yaml'):
+            reloaded = load_source_catalog(path)
+            if (len(reloaded.point_sources), len(reloaded.extended_sources)) != (30, 14) or reloaded.free_parameters:
+                raise RuntimeError('Grouped catalog round trip failed')
+            assets = _model_asset_names(yaml.safe_load(path.read_text()))
+            if len(assets) != len(reloaded.sources) or any(not (packet / name).is_file() for name in assets):
+                raise RuntimeError('Every grouped source must have exactly one model FITS')
+        for path in packet.glob('*.fits'):
+            with fits.open(path) as hdul:
+                hdul.verify('exception')
+
+        # Install models first and replace YAMLs last. Do not overwrite unrelated files.
+        output_directory.mkdir(parents=True, exist_ok=True)
+        for path in [*packet.glob('*.fits'), *packet.glob('*.yaml')]:
+            destination = output_directory / path.name
+            if destination.exists() and path.suffix == '.fits' and path.name not in previous_assets:
+                # A rerun's same named product is safe only if its bytes agree.
+                if _fingerprint(path) != _fingerprint(destination):
+                    raise FileExistsError(f'Unreferenced file blocks catalog output: {destination}')
+            partial = destination.with_suffix(destination.suffix + '.partial')
+            shutil.copy2(path, partial)
+            partial.replace(destination)
+        referenced = set()
+        for path in output_directory.glob('*.yaml'):
+            referenced.update(_model_asset_names(yaml.safe_load(path.read_text())))
+        for name in previous_assets - referenced:
+            path = output_directory / name
+            if path.suffix == '.fits' and path.is_file():
+                path.unlink()
+
+    by_name = {row['source']: row for row in diagnostics}
+    for row in rows:
+        group = COMPONENT_TO_SOURCE[row['source']]
+        row['catalog source'] = group
+        row['model file'] = by_name[group]['model_file']
+        row['grouping relative error'] = by_name[group]['max_bin_relative_error']
     return catalog_path, rows

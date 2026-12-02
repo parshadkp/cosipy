@@ -1,48 +1,82 @@
 # SourceCatTest
 
 This branch adds the creation, comparison and self-contained fitting notebooks to
-`DC4-SourceCat`. Runtime COSIpy changes and independent unit tests are inherited;
-both analysis notebooks and their notebook-specific tests exist only here.
+`DC4-SourceCat`. Runtime COSIpy changes are inherited;
+the analysis notebooks exist only here.
 
 Open `DC4_Static_Source_Catalog_Creator.ipynb` and set `SOURCE_LIBRARY`, `DC4_ROOT`
-and `ORIENTATION`. Run creation to write the 51-source YAML and 36 FITS models into
-the shared external `DC4_ROOT/dc4_source_catalog/` directory, also used by the fitting
-notebook on this branch and the runtime code from `DC4-SourceCat`. The current folder is
-`/Users/parshadkp/Library/CloudStorage/OneDrive-ClemsonUniversity/COSI/Radio_Quiet_AGN/DC4_Files/dc4_source_catalog`.
-The YAML and FITS are not stored in the repository. Creation requires the `cosi-sim` input
-definitions, spectra, maps and light curves. Fitting requires none of these inputs.
+and `ORIENTATION`. The current generator follows Table 7 of the DC4 paper and
+writes 44 frozen source entries (30 point, 14 extended/diffuse), with exactly
+one FITS per source. The paper's 18 prompt burst/GRB/MGF entries stay excluded.
+The shared external model folder is unchanged; no runtime helper is needed by
+`load_model()` or fitting.
 
-The comparison section shows absolute source counts, model/simulation ratios and
-response-folded measured-energy spectra in the native ten bins. It starts with
-Cen A and NGC 4151. Change `COMPARE_SOURCES` to select others, or
-`list(catalog.sources)` for all 51. Extended sources need a verified full-observation
-extended detector response; construction is deferred until it is actually needed.
+The grouping combines the positron 26Al/44Ti line/continuum maps into Disk,
+the thin-disk pair into Thin Disk, the Cygnus isotope lines into Cygnus region,
+and the three CO nova components into Nova CO. Crab's four spectra are summed;
+AGN state pairs remain combined. `source_groups.py` defines all 44 entries in
+paper order. `simulation_files.py` assigns the same 53 event files to those
+entries, with no duplication or discarded photons.
 
-Set `SOURCE_EVENT_ROOT` to your corrected simulations, or override individual
-entries in `source_event_files`. The explicit 51-source mapping is in
-`dc4_catalog_tools/simulation_files.py`. It sums the two files for each grouped AGN
-and uses one file for Crab's combined components. No GRBs/MGFs are included.
-Changed event files invalidate their numerical comparison caches automatically.
-Caches and CSV/PDF outputs stay in `work/`, outside the model folder.
+Creation first builds the original component models in a temporary directory,
+then packs each group. It preserves native spectral samples and refines mixed
+or analytic spectra; Gaussian lines retain fine samples. For spatial-energy
+maps it sums physical intensities on the union of all energy knots. Before
+installation, each packed source is checked against the sum of its original
+incident-bin fluxes, including every NSIDE-8 image pixel for extended sources.
 
-The saved plots currently use the **legacy** DC4 files: total model/simulation
-ratios are 1.0423 for Cen A and 1.0829 for NGC 4151. They are not results from
-the future chunk-corrected simulations. Static source averages can also differ
-from variable-source events through flux/pointing correlations. No event counts
-are used to renormalize the models.
+Validation from the existing 51-entry baseline produced 44 models and 44 FITS,
+with maximum relative source/pixel incident-bin discrepancy 4.22e-8. Standard
+notebook structure and code syntax checks pass. The full creator/migration test also passed in a temporary copy: 44 FITS,
+44 single-component sources, standard `load_model()` loading and unchanged event
+mapping. The two orphaned legacy quiet-state files were cleaned when their YAML
+was absent. No shared observation or catalog has been overwritten during this
+code update, and no fit has been run.
 
-Creation-only code lives in `dc4_catalog_tools/generation.py` and `megalib.py`.
-The installed `cosipy/` package has no catalog creation or fitting helper modules.
-Spectral FITS files contain only two physical columns, their names/units and FITS
-table structure; interpolation is stored as an ordinary model property in YAML.
-Reference times, input hashes and averaging diagnostics remain in notebook output.
+If an optional quiescent YAML is present, creation migrates it too; it shares
+42 FITS with the full catalog and retains two different AGN spectral files.
+The optional-variant migration also passed: 44 references per catalog, 42
+shared models and two variant-specific AGN spectra, with unrelated files kept.
+The actual creator portability/grouping/normalization cells, preparation file
+selection and SciPy model setup all passed against the temporary products.
+Obsolete component FITS are removed only when no remaining catalog refers to
+them. Unrelated files are not deleted. Normal astromodels YAML and the simple
+SPECTRAL_MODEL or SKYMAP/ENERGIES FITS layout remain unchanged.
 
-Run the focused checks with:
+Run the creator, then `DC4_Prepare_FullState_LC_Fixed_Mock.ipynb`, then a fitting
+notebook. Preparation uses all 53 original source files plus the existing
+background; only source grouping and the catalog fingerprint change. Its
+full-state observation remains under `Mock_Data/SourceCatalog_LC_Fixed/`.
+Per-input histograms remain in `DC4_Sources/LC_bug_fits_files/binned/`; lookup by
+verified file/configuration hash allows old component-named caches to be reused.
+No events are drawn or rescaled. Corrected LC files are selected where supplied;
+MAXI J1348 remains the flagged legacy exception.
 
-```sh
-python -m pytest tests/test_source_catalog.py tests/response/test_integrals.py tests/response/test_extended_source_response.py tests/threeml/test_spectral_fitting.py docs/tutorials/spectral_fits/source_catalog/test_catalog_creation.py docs/tutorials/spectral_fits/source_catalog/test_catalog_fitting.py -q
-```
+Both fitting notebooks load the ordinary YAML directly and retain the same
+full three-month exposure and no additional target GTI. Their source-count checks
+now expect 44 entries. Regenerate the preparation metadata after changing the
+catalog, then restart fitting from model setup. Old output cells were cleared
+because their source population and catalog fingerprints are obsolete.
 
-Validation: 40 focused checks passed. The creator contains executed Cen A/NGC 4151
-comparison plots and tables; the fitting notebook contains the executed independent
-CPL recovery check. No new corrected DC4 mock has been substituted yet.
+The SciPy notebook still uses 34 free parameters: NGC 4151's three CPL parameters,
+ten BinnedSED amplitudes each for Crab/MAXI J1820/4C+21.35, and one background
+rate. Its within-bin indices remain fixed at -2, with initial photon-bin fluxes
+matched to the catalog. The other 40 source entries stay fixed. No covariance,
+uncertainty band, HESSE or independent SED fit was added.
+
+The creator compares 12 grouped source spectra and count totals to actual
+simulations in the response's native ten measured-energy bins. The grouping is
+linear and does not correct the pre-existing common response bias or variable
+sources' flux/exposure correlations. Original NGC 4151 input and all selected
+DC3/DC4/DC5 flux conventions are retained; no amplitude is fitted to event counts.
+Source-catalog unit test files remain removed at the user's request; validation
+scripts and scratch model products used for this update live only under /tmp.
+
+The SciPy background rate now has a numerical lower bound of one millionth of
+its input rate. The previous zero lower bound let L-BFGS-B evaluate the gradient
+at zero, raising `ParameterOnBoundary` for parameter 18 (`bkg_norm`). This failure
+was reproduced through the installed threeML minimizer factory in a 19-parameter
+regression; the positive-floor case converged. The actual notebook setup also
+verified the parameter ordering and repair of an existing likelihood without
+rebuilding responses. Boundary failures are recorded per start and do not stop
+the remaining starts. The full scientific fit was not rerun for this fix.

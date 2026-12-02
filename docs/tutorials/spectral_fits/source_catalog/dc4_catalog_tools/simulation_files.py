@@ -1,6 +1,6 @@
 """Explicit source-event paths relative to SOURCE_EVENT_ROOT. Edit for new simulations."""
 
-SIMULATION_FILES = {'cyg_x1_hard': ['DC3/cygX1_hard_3months_unbinned_data_filtered_with_SAAcut.fits.gz'],
+COMPONENT_SIMULATION_FILES = {'cyg_x1_hard': ['DC3/cygX1_hard_3months_unbinned_data_filtered_with_SAAcut.fits.gz'],
  'crab': ['DC4/Crab_DC4_3months_unbinned_data_filtered_with_SAAcut.fits.gz'],
  'one_e_1740_compow': ['DC3/1E1740_compow_3months_unbinned_data_filtered_with_SAAcut.fits.gz'],
  'grs_1758_258': ['DC3/GRS1758_3months_unbinned_data_filtered_with_SAAcut.fits.gz'],
@@ -53,3 +53,15 @@ SIMULATION_FILES = {'cyg_x1_hard': ['DC3/cygX1_hard_3months_unbinned_data_filter
                   'DC3/4C21p35_flare_3months_unbinned_data_filtered_with_SAAcut.fits.gz'],
  'three_c_454p3': ['DC4/3C454p3_low_3months_unbinned_data_filtered_with_SAAcut.fits.gz',
                    'DC4/3C454p3_high_3months_unbinned_data_filtered_with_SAAcut.fits.gz']}
+
+
+# Match the paper-grouped YAML while retaining every original event file once.
+from .source_groups import SOURCE_GROUPS
+
+assert {member for members in SOURCE_GROUPS.values() for member in members} == set(COMPONENT_SIMULATION_FILES)
+SIMULATION_FILES = {
+    name: [path for member in members for path in COMPONENT_SIMULATION_FILES[member]]
+    for name, members in SOURCE_GROUPS.items()
+}
+assert len(SIMULATION_FILES) == 44
+assert sum(map(len, SIMULATION_FILES.values())) == 53
