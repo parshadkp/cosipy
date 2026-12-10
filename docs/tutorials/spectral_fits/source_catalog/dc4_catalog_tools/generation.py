@@ -93,8 +93,8 @@ DC4_SOURCE_DEFINITIONS = {
     'virgo_511': ('DC3', 'Virgo_Gaussian_511'),
 }
 
-# Match the nine rerun event files in LC_bug_fits_files. Every other source
-# keeps its DC3/DC4 definition: this is not a switch to the whole DC5 sky.
+# Use DC5 definitions for nine rerun components. Other sources, including
+# corrected MAXI J1348, keep their DC3/DC4 definitions rather than the DC5 sky.
 LC_FIXED_SOURCE_DEFINITIONS = dict(DC4_SOURCE_DEFINITIONS)
 for _name in (
     'four_c_21p35_noflare', 'four_c_21p35_flare',
@@ -103,10 +103,11 @@ for _name in (
 ):
     LC_FIXED_SOURCE_DEFINITIONS[_name] = ('DC5', DC4_SOURCE_DEFINITIONS[_name][1])
 
-# MAXI J1348 has no DC5 definition and its old simulation is retained. Its
-# DC3 Flux is documented as the on-state flux, not the three-month mean.
-# Convert it using the original 0/1 light curve; do not fit it to event counts.
-LC_FIXED_FLUX_CONVENTIONS = {'maxi_j1348': 'on_state'}
+# The supplied corrected MAXI J1348 rerun uses the original DC3 Flux values
+# as means over the light-curve span. Preserve those numbers: the normalized
+# light curve already has unit mean, so no extra on-state duty factor applies.
+# This explicit choice changes MAXI J1348 only; no counts set its amplitude.
+LC_FIXED_FLUX_CONVENTIONS = {'maxi_j1348': 'mean'}
 
 STATE_GROUPS = {
     "four_c_21p35": ("four_c_21p35_noflare", "four_c_21p35_flare"),
@@ -362,8 +363,8 @@ def _create_component_catalog(source_library, output_directory, start, stop, *,
     The creator is the only step requiring cosi-sim. Returns (YAML path, rows),
     where rows describe each selected component's averaging and input files.
     Defaults match the DC5 reruns plus the retained DC3/DC4 population. The
-    MAXI J1348 on-state amplitude is converted to an observation mean from its
-    original LC. Neither this conversion nor any other amplitude uses counts.
+    MAXI J1348 retains the original DC3 Flux values as light-curve-span means.
+    No amplitude is derived from simulated counts.
     Existing unrelated files are never deleted. Replacing an existing catalog
     requires ``overwrite=True``.
     """

@@ -1,5 +1,31 @@
 # DC4 source catalog
 
+## Analytic spectra versus catalog FITS
+
+`DC4_Source_Catalog_Analytic_vs_FITS_Spectra_Counts.ipynb` audits the source
+models against the published DC4 guide and the selected simulation definitions.
+It defines the NGC 4151/1068 CPL+PL functions, Cen A and 4C+21.35 power laws,
+magnetar log-parabolas, and explicitly declared Gaussian line spectra directly
+in the notebook. A coverage table identifies sources whose independent analytic
+parameters are not supplied; scanned/tabulated spectra are not replaced by
+assumed functions.
+
+The comparison separates literal documented amplitudes, continuous functions
+normalized to `.source` Flux, the same functions sampled at the input energy
+knots, and the existing catalog FITS. It then compares absolute predicted counts
+with the individual source simulations, preferring the supplied LC-fixed reruns.
+Separate published-amplitude curves retain the DC4 guide's galaxy fluxes and
+literal continuum normalizations; they do not overwrite the selected `.source`
+inputs. The notebook records the NGC coefficient differences and the approximately
+threefold published/selected flux differences for LMC, M31 and Virgo.
+All representations share the full three-month history, ordinary unpolarized
+response and source morphology, with no target pointing cut, background or fit
+to counts. This tests spectral conversion and interpolation; it does not remove
+variable-source exposure or polarization mismatches. The 14 GB extended response
+is projected over detector angles in bounded-memory blocks before separable
+extended-source comparisons. Reusable numerical caches stay in `work/`; the
+catalog and data remain unchanged. Tables and figures are saved in the notebook.
+
 ## Branches
 
 * **`DC4-SourceCat`** contains the COSIpy model/integration changes and independent
@@ -19,13 +45,23 @@ includes all 53 source-event files for the same 44 paper-grouped catalog entries
 `DC4_ROOT/Mock_Data/SourceCatalog_LC_Fixed/dc4_full_state_lc_fixed_3months.h5`
 plus its own input audit. It reuses the
 same background and a shared per-file histogram cache in
-`DC4_ROOT/DC4_Sources/LC_bug_fits_files/binned/`. LC-bug-fixed files are preferred;
-MAXI J1348's legacy simulation is
-retained with a warning. Both AGN quiet/flare and low/high pairs are included.
+`DC4_ROOT/DC4_Sources/LC_bug_fits_files/binned/`. LC-bug-fixed files are required
+for the affected sources, including both MAXI sources. Selectors accept `.fits`
+and `.fits.gz`, preferring an uncompressed correction when supplied; MAXI J1348
+now uses `LC_bug_fits_files/MAXIJ1348_3months_unbinned_data_filtered_with_SAAcut.fits`.
+Both AGN quiet/flare and low/high pairs are included.
 The generator selects DC5 definitions for the nine supplied rerun files while
-retaining the other DC3/DC4 sources. MAXI J1348's original on-state amplitude is
-converted to a mean with its original 0/1 light curve. No amplitudes are fitted
-to simulation counts, and the original NGC 4151 injection remains selected.
+retaining the other DC3/DC4 sources. For the supplied MAXI J1348 rerun, the
+original DC3 `.Flux` values are interpreted as means over the light-curve span;
+the extra on-state duty factor is removed for this source only. No amplitudes
+are fitted to simulation counts, and the original NGC 4151 injection remains selected.
+The corrected MAXI J1348 input has 1,818,454 events (137,791 previously),
+including 47,134 events in the saved NGC 4151 pointing selection (3,579
+previously). The MAXI J1348 catalog spectrum now uses a combined mean `.Flux`
+of 0.0886443301 ph cm^-2 s^-1, increasing it by 13.1945337 relative to the
+previous duty-reduced spectrum. Its selected prediction is about 60,532 counts
+(model/simulation 1.284); the full-observation ratio is approximately 1.155.
+The remaining disagreement is not removed by adjusting the catalog to counts.
 
 Then run `DC4_Static_Source_Catalog_Spectral_Fit.ipynb`. All analysis functions are
 written directly in commented cells: no catalog/fitting helper imports and no
@@ -154,28 +190,155 @@ the static, full-observation catalog.
 ## Spectral fit after the pointing cut
 
 `DC4_Static_Source_Catalog_NGC4151_PointingCut_VariableNorm_SciPy.ipynb` fits
-the saved three-month, 60-degree NGC 4151 selection and its matching background.
-Run the pointing-counts notebook first to prepare these products and the native
-extended response. The fitting notebook compares a fixed-catalog baseline with
-one free overall normalization each for Crab, 4C+21.35, MAXI J1820+070,
-MAXI J1348-630, PSR B1259-63, and LS 5039. Their catalog spectral shapes and
-component ratios stay fixed. NGC 4151 has a free CPL normalization, index
-(-5 to +5), and cutoff, plus one free instrumental-background rate: four free
-parameters in the baseline and ten in the second fit. MAXI J1348 retains the
-legacy-simulation warning.
+the full-state three-month mock with a **45-degree** NGC 4151 pointing cut,
+using the same target, background, optimizer, bounds and starts as the quiescent
+notebook. It prepares matching selected data/background from their combined
+event inputs and reuses the GTI-specific native extended response. The full-state
+YAML and both model folders remain unchanged.
 
-Both variants use the full native `(Em, Phi, PsiChi)` Poisson likelihood through
-standard COSIpy and threeML SciPy L-BFGS-B, with multiple starts. The remaining
-37 sources are folded once into a separate, fixed detector-space sky component;
-changing the instrumental-background rate never rescales those sky counts.
-The fixed extended maps are contracted together through the native response in
-small sky blocks, with checks against existing native and energy-projected
-predictions. Their full angular expectations are retained for fitting. Numerical
-caches are reused; parameter tables, trial results, spectra and projected count
-residuals are saved in the notebook. No covariance band or SED is calculated.
-The saved run gains `2 Δlog L = 57.94` with six extra amplitudes, but NGC 4151's
-index reaches +5 and three nuisance amplitudes also reach bounds. Overall
-normalizations alone therefore do not recover a well-constrained target shape.
+The matched controls use a fixed catalog and six free overall normalizations:
+Crab, 4C+21.35, MAXI J1820+070, MAXI J1348-630, PSR B1259-63 and LS 5039.
+These controls keep the catalog's summed 4C quiet/flare spectrum. An additional
+fit replaces 4C only in memory by two fixed spectral shapes with independent
+quiet and flare amplitudes. Each component uses its own light-curve-weighted
+standard point response. The other five nuisance amplitudes stay free. The
+target CPL index is fixed at -1.75; its normalization and cutoff and the
+instrumental-background rate are free, giving 3, 9 and 10 free parameters for
+the fixed, free-summed and free-state catalog variants.
+
+This diagnostic reads the matching DC5 4C `.source`, spectrum and light-curve
+files from `cosi-sim`. It normalizes each spectrum to the original full-LC mean
+Flux and weights each selected orientation interval by the exact piecewise-linear
+profile average divided by the complete-LC mean. No extra duty/chunk factor or
+GTI renormalization is applied. The two mean component spectra are checked
+against the catalog in every native photon-energy bin. Small spectral FITS and
+full detector-space state templates are cached under `work/`; no catalog assets
+or per-source orientation files are written. A notebook response adapter scales
+these fixed-shape templates inside the standard COSIpy/threeML Poisson flow;
+the library itself is unchanged.
+
+An optional no-catalog control is reported as unavailable if an occupied bin
+has zero target/background support. The current full-state selection has one
+such single-count bin, so its likelihood is not finite with the unchanged
+zero-pseudocount background. The catalog fits continue with all observed bins
+retained. The other 37 catalog sources remain a separate fixed sky expectation,
+never rescaled by the free instrumental-background rate. Independent multistart
+SciPy L-BFGS-B cells save parameter tables, best-fit spectra and projected
+residuals. No covariance band or SED is calculated.
+
+## Crab full-three-month diagnostic
+
+`DC4_Static_Source_Catalog_Crab_Full3Months_VariableNorm_BinnedSED_SciPy.ipynb`
+uses the prepared full-state three-month observation and matching background,
+with no additional pointing/GTI cut. It compares Crab's catalog shape with one
+free amplitude, the same fit with five variable-source amplitudes free, and a
+Crab `BinnedSED` fit with ten independent true-energy amplitudes plus those
+five nuisance amplitudes. Including one instrumental-background rate, these
+variants have 2, 7 and 16 parameters. The binned Crab model retains the catalog
+shape inside each bin and reproduces its initial photon-bin integrals exactly.
+NGC 4151 remains its frozen catalog spectrum in this diagnostic.
+
+Fits use the standard COSIpy/threeML Poisson flow and multistart SciPy L-BFGS-B.
+The fixed catalog is kept separate from the instrumental background. Frozen
+extended sources are contracted together through the native full-observation
+response; the first missing response build is large and resumable. Model and
+response caches include full-history/configuration and model-file hashes, so
+NGC 4151 pointing-cut responses cannot be substituted. Best-fit spectra,
+parameters, likelihood comparisons and detector-count residuals are displayed
+in the notebook; no covariance bands or independent SED extraction are added.
+Set `FREE_INSTRUMENTAL_BACKGROUND=False` for a control at the known injected
+background rate; the variants then have 1, 6 and 15 free parameters. The mock
+was assembled using the same background histogram provided to these fits.
+
+This intentionally retains the unpolarized continuum response used in the
+NGC 4151 notebook. Crab's polarized simulation can disagree in detector angles
+even when its energy spectrum agrees. Flexible spectral amplitudes are a
+diagnostic, not a correction for missing polarization or time-dependent
+angular response.
+
+The NGC 4151 pointing selection contains 54,915 target counts, compared with
+599,435 Crab counts, 893,599 4C+21.35 counts and 25,071,036 instrumental-background
+counts. Small fractional source-model discrepancies can therefore be substantial
+relative to the target. The current source-only angular checks show stronger
+azimuth-dependent residuals for polarized Crab/MAXI J1348 than for unpolarized
+NGC 4151/4C+21.35. This motivates a polarization-response closure test; it does
+not establish how much of the target's bias comes from polarization. A saved
+fit result and dedicated response-closure checks are needed before assigning
+the target's bias to a particular cause.
+
+## NGC 1068 pointing-cut CPL comparison
+
+`DC4_Static_Source_Catalog_NGC1068_PointingCut_CPL_SciPy.ipynb` defaults to a
+45-degree pointing cut over the three-month full-state simulation. It selects
+the same GTI from combined source events, instrumental-background events and
+spacecraft history, and saves new selected mock/background products. Responses
+and event histograms are cached by the actual inputs and GTI. The first native
+extended-response build is large and resumable; it never substitutes a scaled
+full-observation response.
+
+Three independent multistart threeML SciPy L-BFGS-B cells fit NGC 1068 with a CPL:
+no source catalog, a fixed catalog, and free overall normalizations for nearby
+catalog point sources. The default 60-degree sky-neighbor radius selects Crab
+(47.3 degrees away) and 3C 454.3 (58.6 degrees away), subject to nonzero response.
+This sky radius differs from the 45-degree pointing limit. Source shapes and
+component ratios remain fixed; no per-bin nuisance scales are introduced. The
+target normalization, index and cutoff and the instrumental-background rate
+are free in every variant, giving 4, 4 and 6 parameters if both neighbors
+contribute. A fixed-index control is configurable. All three fits use the same
+selected full mock; the no-catalog fit is not an isolated-source fit.
+
+The notebook displays parameter values, best-fit spectra, full-model count
+spectra and projected residuals. No covariance bands, parameter uncertainties
+or SED points are computed. The injected target contains a nonthermal tail;
+a CPL-only fit need not recover the injected thermal parameters exactly.
+Static catalog averages and the unpolarized continuum response retain the
+same variability/polarization limitations as the other diagnostic notebooks.
+There is no background pseudocount by default; zero-support observed bins are
+checked explicitly, and any optional regularization is shared by all variants.
+
+## Separate quiescent catalog and NGC 4151 45-degree fit
+
+`DC4_Prepare_Quiescent_LC_Fixed_Mock.ipynb` creates the self-contained folder
+`DC4_ROOT/dc4_source_catalog_quiescent/`, containing
+`dc4_catalog_quiescent.yaml` and 44 model FITS. It copies the current full-state
+catalog and replaces only 4C+21.35's combined spectrum with its no-flare spectrum
+and 3C 454.3's combined spectrum with its low-state spectrum. The other 42 FITS
+are byte-for-byte copies, including corrected MAXI J1348. The ordinary YAML
+format and relative asset paths are preserved. The two quiet spectra have
+explicit `_quiescent.fits` filenames, making their YAML references and catalog
+fingerprint distinct from the full-state catalog. The full-state products remain
+unchanged. Creation uses cosi-sim; fitting does not.
+
+The preparation overwrites
+`Mock_Data/SourceCatalog_LC_Fixed/dc4_quiescent_lc_fixed_3months.h5` and its
+existing input audit with the current corrected simulations. It subtracts only
+the two actual flare/high-state histograms from the current full-state mock,
+preserving the instrumental background exactly once. There are 44 grouped sources
+and 51 retained source-event files. The retained simulations still follow their
+original quiet/low light curves; they are not converted to steady three-month
+on-state sources. Other variable/transient source simulations remain included.
+The updated full-observation quiet mock has 13,505,277 source counts and
+168,648,544 instrumental-background counts, for 182,153,821 total counts.
+
+It also exports
+`dc4_quiescent_lc_fixed_sources_3months_unbinned.fits` next to that mock. This
+timestamp-preserving, source-only input is needed to construct new pointing
+selections; the existing time-collapsed HDF5 histogram cannot supply a new GTI.
+The FITS is explicitly marked quiescent and tied to the packaged catalog hash.
+
+`DC4_Static_Source_Catalog_NGC4151_Quiescent_PointingCut_CPL_SciPy.ipynb`
+uses that package and event input with a 45-degree NGC 4151 pointing cut. It
+applies the same GTI to source events, instrumental-background events and
+orientation. New selected data and background products are saved in the usual
+pointing-cut and background folders. The notebook compares no catalog, a fixed
+catalog, and free overall amplitudes for the six nuisance sources used in the
+earlier NGC 4151 test: Crab, 4C+21.35, MAXI J1820+070, MAXI J1348-630,
+PSR B1259-63 and LS 5039, subject to nonzero response. All their spectral shapes
+remain fixed. NGC 4151 is CPL only, with index fixed at -1.75 by default;
+normalization, cutoff and the instrumental-background rate are fitted. Set
+`FIX_TARGET_INDEX=False` to fit the index. Independent multistart standard
+threeML SciPy fit cells show parameter values, spectra and projected count
+residuals. Covariance bands, parameter uncertainties and SED points are omitted.
 
 ## Simple spectral FITS
 
@@ -239,8 +402,9 @@ Some original DC3/DC4 transient `.Flux` values are peak/on-state values. The
 generator therefore uses the explicit `LC_FIXED_SOURCE_DEFINITIONS` selection
 for this mixed mock: DC5 inputs for 4C+21.35 quiet/flare, 3C 454.3 low/high,
 MAXI J1820, PSR B1259 and all three CO nova entries; other definitions stay
-DC3/DC4. `LC_FIXED_FLUX_CONVENTIONS` marks only the retained MAXI J1348 input
-as on-state. Selected DC5 mean amplitudes are not duty-scaled a second time.
+DC3/DC4. `LC_FIXED_FLUX_CONVENTIONS` explicitly marks the MAXI J1348 DC3 values
+as light-curve-span means for this rerun. No extra duty factor is applied to
+MAXI J1348 or to the selected DC5 mean amplitudes.
 The creator displays definitions, conventions, mean fluxes and hashes in its
 notebook output, not in the YAML schema or a separate CSV.
 
@@ -254,7 +418,8 @@ that limitation or calibrate the catalog to the observed counts.
 
 Static averaging discards flux/pointing correlations. The prepared observation is
 a mixture of available corrected simulations and legacy inputs; it is not a newly
-simulated steady sky. In particular, MAXI J1348 is still uncorrected. A steady/average
+simulated steady sky. Both MAXI event inputs now use supplied corrections;
+MAXI J1348's mean-flux interpretation is explicitly configured above. A steady/average
 mock remains useful for a controlled static-catalog test. Excluded prompt events
 must be absent or handled separately in matching observations.
 

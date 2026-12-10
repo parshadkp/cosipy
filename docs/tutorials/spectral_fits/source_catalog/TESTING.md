@@ -49,8 +49,8 @@ background; only source grouping and the catalog fingerprint change. Its
 full-state observation remains under `Mock_Data/SourceCatalog_LC_Fixed/`.
 Per-input histograms remain in `DC4_Sources/LC_bug_fits_files/binned/`; lookup by
 verified file/configuration hash allows old component-named caches to be reused.
-No events are drawn or rescaled. Corrected LC files are selected where supplied;
-MAXI J1348 remains the flagged legacy exception.
+No events are drawn or rescaled. Corrected LC files are required for the affected
+sources, including MAXI J1348. Both `.fits` and `.fits.gz` corrections are accepted.
 
 Both fitting notebooks load the ordinary YAML directly and retain the same
 full three-month exposure and no additional target GTI. Their source-count checks
@@ -80,3 +80,48 @@ regression; the positive-floor case converged. The actual notebook setup also
 verified the parameter ordering and repair of an existing likelihood without
 rebuilding responses. Boundary failures are recorded per start and do not stop
 the remaining starts. The full scientific fit was not rerun for this fix.
+
+## Corrected MAXI J1348 event replacement
+
+The full-state mock and combined source-event FITS were rebuilt using
+`LC_bug_fits_files/MAXIJ1348_3months_unbinned_data_filtered_with_SAAcut.fits`.
+This replaces 137,791 legacy events with 1,818,454 corrected events. The full
+mock now contains 183,865,480 counts, including the unchanged 168,648,544-count
+instrumental background. Every detector-bin change was verified to equal the
+new MAXI histogram minus its legacy histogram; all catalog YAML/FITS hashes
+were verified unchanged.
+
+The 60-degree NGC 4151 mock was also rebuilt with the same GTI (668 intervals,
+980,415 live seconds). MAXI contributes 47,134 selected counts instead of 3,579;
+the selected mock now contains 26,898,859 counts. Its background is unchanged
+in every detector bin, and individually selected source files reproduce the
+combined selected source histogram exactly. Previous fitted results were
+cleared; no new spectral fit was performed for this event replacement.
+
+Immediately after the event replacement, the old duty-reduced catalog predicted
+about 4,588 selected MAXI J1348 counts (model/simulation 0.0973). The mean-flux
+interpretation was subsequently updated as described below.
+
+## MAXI J1348 mean-flux interpretation
+
+For this corrected rerun, `LC_FIXED_FLUX_CONVENTIONS['maxi_j1348']` is explicitly
+`mean`: the original DC3 `.Flux` values, 0.08633295828868433 and
+0.0023113717669982913 ph cm^-2 s^-1, are treated as means over the LC span.
+The extra 0.0757889612 duty factor is removed for MAXI J1348 only. The combined
+mean flux is 0.08864433005568262 ph cm^-2 s^-1.
+
+Only `dc4_source_catalog/maxi_j1348.fits` was regenerated from the original two
+tabulated spectra using the creator's normalization and packing routines.
+Its energy samples are identical, and every flux value and all ten native
+incident-energy-bin integrals increase by 13.194533662371805. The packed model
+also agrees with the sum of the two independently normalized components.
+The YAML and all other catalog assets are byte-for-byte unchanged; all 44
+sources remain frozen. The mock events, background, GTI, response configuration,
+and fit settings are unchanged. The prediction cache includes the model FITS
+hash, so MAXI's old expectation cannot be reused for the updated model.
+
+The new selected prediction is approximately 60,532 counts, versus 47,134
+simulated counts (ratio 1.284). The full-observation ratio inferred by linear
+rescaling of the saved full-observation prediction is approximately 1.155.
+These are model predictions, not counts-derived catalog adjustments. No new
+spectral fit was performed for this normalization change.
