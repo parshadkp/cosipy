@@ -6,6 +6,8 @@ from astropy.time import Time
 from astropy.io import fits
 
 from histpy import HealpixAxis
+from mhealpy import HealpixMap
+from scoords import SpacecraftFrame
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -287,6 +289,87 @@ class GoodTimeInterval():
 
         return cls(sc_history.intervals_tstart[start_idx],
                    sc_history.intervals_tstop[stop_idx])
+
+    @classmethod
+    def from_response_cut(cls, target_coord: SkyCoord,
+                          sc_history: 'SpacecraftHistory', rate_map: HealpixMap,
+                          min_rate: u.Quantity, earth_occ: bool = False, *,
+                          contaminants=(), max_contaminant_to_target_ratio=None):
+        """Build a GTI using expected source rates at the spacecraft pointing.
+
+        Parameters
+        ----------
+        target_coord : astropy.coordinates.SkyCoord
+            Fixed celestial position of the target.
+        sc_history : cosipy.spacecraftfile.SpacecraftHistory
+            Spacecraft orientation and interval boundaries. Rates and visibility
+            are evaluated at each interval's start, as in ``from_pointing_cut``.
+        rate_map : mhealpy.HealpixMap
+            Target count-rate map in the spacecraft frame, such as the result of
+            ``FullDetectorResponse.get_source_rate_map``.
+        min_rate : astropy.units.Quantity
+            Inclusive minimum target rate per unit livetime. The target rate
+            must also be positive, even when the minimum is zero.
+        earth_occ : bool, optional
+            Exclude intervals when the target is occulted. When enabled, each
+            occulted contaminant contributes zero to the ratio during that interval.
+        contaminants : iterable of (SkyCoord, HealpixMap), optional
+            Fixed celestial positions and count-rate maps for nearby sources.
+            Use the same measured-energy band with each source's own flux model.
+        max_contaminant_to_target_ratio : float, optional
+            Inclusive upper limit on the summed contaminant rate divided by the
+            target rate. Must be specified together with ``contaminants``.
+
+        Returns
+        -------
+        GoodTimeInterval
+            Intervals satisfying the response and visibility requirements.
+        """
+        min_rate = float(u.Quantity(min_rate).to_value(u.Hz))
+        if not np.isfinite(min_rate) or min_rate < 0:
+            raise ValueError("min_rate must be finite and non-negative.")
+
+        contaminants = tuple(contaminants)
+        if bool(contaminants) != (max_contaminant_to_target_ratio is not None):
+            raise ValueError("Specify contaminants and max_contaminant_to_target_ratio together.")
+        if contaminants:
+            max_ratio = float(max_contaminant_to_target_ratio)
+            if not np.isfinite(max_ratio) or max_ratio < 0:
+                raise ValueError("max_contaminant_to_target_ratio must be finite and non-negative.")
+
+        starts = sc_history.intervals_tstart
+        stops = sc_history.intervals_tstop
+
+        def interval_rates(coord, source_map):
+            if not coord.isscalar:
+                raise ValueError("Each source position must be a scalar SkyCoord.")
+            if not isinstance(source_map, HealpixMap) or not isinstance(source_map.coordsys, SpacecraftFrame):
+                raise ValueError("Each rate map must be a HealpixMap in spacecraft coordinates.")
+
+            path = sc_history.get_target_in_sc_frame(coord)
+            directions = path if path.isscalar else path[:-1]
+            rates = u.Quantity(source_map.get_interp_val(directions)).to_value(u.Hz)
+            rates = np.broadcast_to(rates, starts.shape)
+            if not np.all(np.isfinite(rates) & (rates >= 0)):
+                raise ValueError("Interpolated source rates must be finite and non-negative.")
+            if earth_occ:
+                rates = np.where(sc_history.get_earth_occ(coord)[:-1], 0, rates)
+            return rates
+
+        target_rates = interval_rates(target_coord, rate_map)
+        keep = (target_rates > 0) & (target_rates >= min_rate)
+        if contaminants:
+            contaminant_rates = np.zeros_like(target_rates)
+            for coord, contaminant_map in contaminants:
+                contaminant_rates += interval_rates(coord, contaminant_map)
+            keep &= contaminant_rates <= max_ratio * target_rates
+
+        # Combine adjacent selected intervals while preserving gaps in the history.
+        selected = np.flatnonzero(keep)
+        if selected.size == 0:
+            return cls(starts[:0], stops[:0])
+        boundaries = np.concatenate(([True], starts[selected[1:]] != stops[selected[:-1]], [True]))
+        return cls(starts[selected[boundaries[:-1]]], stops[selected[boundaries[1:]]])
 
     @classmethod
     def from_region_cut(cls,

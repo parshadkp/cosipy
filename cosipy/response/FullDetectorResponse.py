@@ -11,7 +11,7 @@ from astropy.coordinates import SkyCoord
 
 from scoords import SpacecraftFrame, Attitude
 
-from mhealpy import HealpixBase
+from mhealpy import HealpixBase, HealpixMap
 
 from histpy import Axes, HealpixAxis
 from cosipy.polarization import PolarizationConvention, PolarizationAxis
@@ -19,6 +19,7 @@ from cosipy.polarization import PolarizationConvention, PolarizationAxis
 from .DetectorResponse import DetectorResponse
 from .PointSourceResponse import PointSourceResponse
 from .ExtendedSourceResponse import ExtendedSourceResponse
+from .functions import get_integrated_spectral_model
 
 import logging
 logger = logging.getLogger(__name__)
@@ -492,6 +493,51 @@ class FullDetectorResponse(HealpixBase):
                                 contents = dr,
                                 unit = self.unit,
                                 copy_contents = False)
+
+    def get_source_rate_map(self, spectrum, measured_energy_bins=None):
+        """Compute the expected unpolarized source rate at each incident direction.
+
+        Parameters
+        ----------
+        spectrum : astromodels.Function1D
+            Differential photon flux, with units, in the true-energy axis unit.
+        measured_energy_bins : slice, optional
+            Contiguous slice of regular ``Em`` bins to count. The default uses
+            all measured-energy bins. The spectrum is integrated over all
+            ``Ei`` bins so migration into the selected band is included.
+
+        Returns
+        -------
+        mhealpy.HealpixMap
+            Expected counts per second of livetime on the spacecraft-frame
+            ``NuLambda`` grid, for use with ``GoodTimeInterval.from_response_cut``.
+        """
+        if 'Em' not in self.axes.labels:
+            raise ValueError("Source rate maps require a response with an Em axis.")
+
+        n_em = self.axes['Em'].nbins
+        if measured_energy_bins is None:
+            measured_energy_bins = slice(None)
+        if not isinstance(measured_energy_bins, slice):
+            raise TypeError("measured_energy_bins must be a slice.")
+        start, stop, step = measured_energy_bins.indices(n_em)
+        if start >= stop or step != 1:
+            raise ValueError("Select at least one contiguous measured-energy bin.")
+
+        flux = get_integrated_spectral_model(spectrum, self.axes['Ei'])
+        # The projection sums the Pol bins. This is the same unpolarized
+        # weighting used by PointSourceResponse.get_expectation.
+        flux_weights = flux.contents.to_value(u.Hz / self.unit)
+        if not np.all(np.isfinite(flux_weights) & (flux_weights >= 0)):
+            raise ValueError("The spectrum must give finite, non-negative integrated flux.")
+
+        rates = np.empty(self.npix)
+        for pixel in range(self.npix):
+            spectral_response = self[pixel].get_spectral_response(copy=False)
+            area = spectral_response.to_dense(copy=False).contents.value
+            rates[pixel] = flux_weights @ area[:, start:stop].sum(axis=1)
+
+        return HealpixMap(rates, scheme=self.scheme, coordsys=self.coordsys, unit=u.Hz)
 
 
     def get_point_source_response(self,
