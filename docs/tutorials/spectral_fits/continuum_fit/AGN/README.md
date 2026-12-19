@@ -12,20 +12,24 @@ new sensitivity data and checkpoints under `data/`.
 
 1. In `Fluctuate_True`, run
    `NGC4151_Paper_Plots_TH_NTH_BrokenPL_Fluctuate_True.ipynb`.
-   It uses a 1 MeV break, a fixed lower photon index of 1, and an injected
+   It uses a 0.5 MeV break, a fixed lower photon index of 1, and an injected
    upper photon index of 2.8 for the two NGC 4151 thermal states. It fits
    300 Poisson trials per scan anchor over the full 0.1–10 MeV band with
    the upper photon index and tail normalization free. The output includes
    the full-band injection fraction and flux density at the 200 keV pivot
    for 50% power at the common ΔTS benchmark of 13.22. It also saves the
-   24-month and 3-month fit summaries and count histograms.
+   24-month and 3-month fit summaries and count histograms. The 24-month
+   paper figures overlay the two cutoff cases and include SED versions
+   using the fitted hybrid shape and default fixed-index power-law bins.
+   The SED plots hold the background fixed and retry unstable fits from
+   alternate starts.
 2. Run `NGC4151_Paper_Plots_Models.ipynb` from this directory. It reads the
    two 24-month broken-tail manifests to update the Case 2 panels of the
    four-panel injected spectra figure.
 
 The broken-tail notebook is self-contained with respect to the older
 Case 2 sensitivity notebooks. Its scan groups are checkpointed under
-`data/Case2_Broken_PL/`. If changing the exposure, response, injected
+`data/Case2_Broken_PL_0p5MeV/`. If changing the exposure, response, injected
 shape, trial seeds, or fit prescription, use a separate checkpoint
 directory and run the corresponding simulations again.
 

@@ -1,5 +1,6 @@
 """Poisson response-folded fits for the NGC 4151 broken-power-law tail."""
 
+from copy import deepcopy
 from functools import lru_cache
 from pathlib import Path
 import json
@@ -12,8 +13,11 @@ import numpy as np
 from numpy.polynomial.legendre import leggauss
 import pandas as pd
 from scipy.integrate import quad
+from scipy.optimize import brentq
 
+from agn_binned_sed_fit_utils import JointSEDTemplates, classify_sed_ts_only
 from agn_cosi_fit_utils import _hist_values
+from cosipy.threeml import BinnedSED
 from cosipy.response.integrals import get_integral_values
 
 sensitivity_dir = Path(__file__).resolve().parents[3] / "Sensitivity_calculator"
@@ -26,9 +30,10 @@ from agn_fixed_case_sensitivity import (
 )
 
 PAPER_DIR = DEFAULT_OUTPUT_ROOT.parent
-SCAN_DIR = DEFAULT_OUTPUT_ROOT / "Case2_Broken_PL"
 TARGET_DELTA_TS = 13.22
-BREAK_KEV = 1000.0
+BREAK_KEV = 500.0
+BREAK_TAG = f"{BREAK_KEV / 1000:g}".replace(".", "p") + "MeV"
+SCAN_DIR = DEFAULT_OUTPUT_ROOT / f"Case2_Broken_PL_{BREAK_TAG}"
 LOW_PHOTON_INDEX = 1.0
 BREAK_SCALE = 0.1
 HIGH_INDEX_BOUNDS = (-5.0, 1.0)
@@ -45,7 +50,7 @@ REFERENCE_TAIL_K = {"2A": 8.882653319852058e-7, "2B": 1.464415e-6}
 def prepare_broken_tail(case_label, exposure_months=24):
     case = {
         "case_tag": f"Case{case_label}_Broken_PL",
-        "description": f"NGC 4151 Case {case_label} with a 1 MeV non-thermal break",
+        "description": f"NGC 4151 Case {case_label} with a {BREAK_KEV / 1000:g} MeV non-thermal break",
         "fit_pivot_keV": 200.0,
         "longitude_deg": 155.077,
         "latitude_deg": 75.063,
@@ -318,6 +323,8 @@ def prepare_broken_tail(case_label, exposure_months=24):
         "prepared": prepared, "thermal": thermal, "template": template,
         "thermal_flux": thermal_flux, "reference_tail_flux": reference_tail_flux,
         "nominal_counts": background_counts + thermal_counts,
+        "response_matrix": response_matrix, "fit_background": fit_background,
+        "raw_background": background_counts, "bg_step": BG_STEP, "ei_edges": ei_edges,
         "fit": lambda fraction, **kwargs: fit_realization(fraction, template, **kwargs),
         "band": lambda result, energies: spectral_band(result, template, energies),
     }
@@ -466,7 +473,7 @@ def save_representative_case(analysis, case_label, fraction, seed, seed_label,
     observed[:] = counts.reshape(histogram_shape)
 
     SCAN_DIR.mkdir(parents=True, exist_ok=True)
-    stem = f"NGC4151_Case{case_label}_BrokenPL_1MeV_{exposure_months}months"
+    stem = f"NGC4151_Case{case_label}_BrokenPL_{BREAK_TAG}_{exposure_months}months"
     source_path = SCAN_DIR / f"{stem}_source.hdf5"
     observed_path = SCAN_DIR / f"{stem}_seed{seed_label}.hdf5"
     _write_histogram_overwrite(hist, source_path)
@@ -482,6 +489,7 @@ def save_representative_case(analysis, case_label, fraction, seed, seed_label,
         "target_delta_ts": TARGET_DELTA_TS, "target_pass_probability": 0.5,
         "f_nt_0p1_10_MeV": fraction,
         "tail_K_200keV": scale * float(tail.evaluate_at(200.0)),
+        "tail_dnde_at_break": scale * float(tail.evaluate_at(BREAK_KEV)),
         "tail_dnde_1MeV": scale * float(tail.evaluate_at(1000.0)),
         "tail_to_thermal_200keV": scale * float(tail.evaluate_at(200.0)) / float(analysis["thermal"].evaluate_at(200.0)),
         "tail_flux_0p1_10_MeV": result["tail_flux_0p1_10_MeV"],
@@ -491,6 +499,9 @@ def save_representative_case(analysis, case_label, fraction, seed, seed_label,
         "thermal_only_cutoff_keV": float(np.exp(result["thermal_fit"].values["log_cutoff"])),
         "hybrid_thermal_cutoff_keV": float(np.exp(fit.values["log_cutoff"])),
         "hybrid_upper_photon_index": float(-fit.values["tail_index"]),
+        "hybrid_thermal_K_200keV": float(analysis["thermal"].K.value * fit.values["thermal_scale"]),
+        "hybrid_tail_K_200keV": float(tail.K.value * fit.values["tail_scale"]),
+        "hybrid_background_scale": float(1 + analysis["bg_step"] * fit.values["background_shift"]),
         "source_expectation_file": str(source_path), "median_data_file": str(observed_path),
     }
     if bracket is not None:
@@ -498,3 +509,123 @@ def save_representative_case(analysis, case_label, fraction, seed, seed_label,
     filename = SCAN_DIR / f"{stem}.json"
     filename.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n")
     return manifest, result
+
+
+def fitted_components(analysis, result):
+    """Build the fitted shapes used for plotting and for the response-bin SED."""
+    fit = result["hybrid_fit"]
+    thermal = deepcopy(analysis["thermal"])
+    tail = deepcopy(analysis["template"]["shape"])
+    thermal.K.value *= fit.values["thermal_scale"]
+    thermal.xc.value = np.exp(fit.values["log_cutoff"])
+    tail.K.value *= fit.values["tail_scale"]
+    tail.beta.value = fit.values["tail_index"]
+    return thermal, tail
+
+
+def conditional_sed_limit(templates, fit, counts, bin_index):
+    """Integrate the conditional 95% posterior with a flat nonnegative K prior."""
+    occupied = counts > 0
+    bin_template = templates.templates[bin_index] / templates.probe_k[bin_index]
+    all_source = (fit.k / templates.probe_k) @ templates.templates
+    base = templates.background + all_source - fit.k[bin_index] * bin_template
+    relevant = occupied & (bin_template > 0)
+    scale = templates.k_scale[bin_index]
+    observed = counts[relevant]
+    ratio = scale * bin_template[relevant] / base[relevant]
+    total = scale * bin_template.sum()
+    cap = templates.max_k[bin_index] / scale
+
+    def log_density(x):
+        return float(observed @ np.log1p(x * ratio) - x * total)
+
+    def score(x):
+        return float(observed @ (ratio / (1 + x * ratio)) - total)
+
+    if score(0) <= 0:
+        mode = 0.0
+    elif score(cap) >= 0:
+        raise RuntimeError(f"SED bin {bin_index + 1} posterior peaks at its prior bound.")
+    else:
+        mode = brentq(score, 0, cap)
+    peak = log_density(mode)
+
+    def density(x):
+        return np.exp(log_density(x) - peak)
+
+    edge = min(cap, max(mode + 1.0, 2 * mode))
+    while edge < cap and log_density(edge) - peak > -40:
+        edge = min(cap, 2 * edge)
+
+    def integral(lo, hi):
+        return quad(density, lo, hi, epsabs=1e-9, epsrel=1e-8)[0]
+
+    left_mass = integral(0, mode)
+    total_mass = left_mass + integral(mode, edge)
+    if total_mass <= 0 or not np.isfinite(total_mass):
+        raise RuntimeError(f"Could not integrate the posterior in SED bin {bin_index + 1}.")
+    if 0.95 * total_mass <= left_mass:
+        quantile = brentq(lambda trial: integral(0, trial) - 0.95 * total_mass, 0, mode)
+    else:
+        quantile = brentq(
+            lambda trial: left_mass + integral(mode, trial) - 0.95 * total_mass, mode, edge,
+        )
+    if quantile >= 0.9 * cap:
+        raise RuntimeError(f"SED bin {bin_index + 1} Bayesian limit reaches its prior bound.")
+    return float(quantile * scale)
+
+
+def fit_broken_binned_sed(analysis, result, *, default_powerlaw=False):
+    """Fit the paper SED on positive raw-background cells with fixed background."""
+    thermal, tail = fitted_components(analysis, result)
+    shape = thermal + tail
+    edges = analysis["ei_edges"]
+    pivots = np.sqrt(edges[:-1] * edges[1:])
+    initial_k = np.asarray(shape.evaluate_at(pivots), dtype=float)
+    sed = BinnedSED.from_response(
+        analysis["prepared"]["response"],
+        spectral_shape=None if default_powerlaw else shape,
+        initial_fluxes=initial_k,
+    )
+    sed.set_units(u.keV, FLUX_UNIT)
+    probe_k = np.maximum(initial_k, 1e-8)
+    for parameter, probe in zip(sed.normalizations, probe_k):
+        parameter.value = float(probe)
+    bin_integrals = np.array([sed.integral(lo, hi) for lo, hi in zip(edges[:-1], edges[1:])])
+    supported = analysis["raw_background"] > 0
+    scale = 1 + analysis["bg_step"] * result["hybrid_fit"].values["background_shift"]
+    templates = JointSEDTemplates(
+        analysis["fit_background"][supported] * scale,
+        analysis["response_matrix"][supported].T * bin_integrals[:, None],
+        probe_k,
+        [parameter.max_value for parameter in sed.normalizations],
+    )
+    counts = result["counts"][supported]
+    fit = templates.fit(
+        counts, initial_k=initial_k, profile_ts=True, intervals=True,
+        multistart_on_demand=True,
+    )
+    upper_profile = fit.upper95.copy()
+    weak = fit.ts < 1.0
+    for index in np.flatnonzero(weak):
+        fit.upper95[index] = conditional_sed_limit(templates, fit, counts, index)
+
+    conversion = KEV_TO_ERG * pivots**2
+    result_frame = classify_sed_ts_only(pd.DataFrame({
+        "bin_index": np.arange(1, len(edges)),
+        "e_min_keV": edges[:-1], "e_max_keV": edges[1:], "e_ref_keV": pivots,
+        "source_K": fit.k, "source_K_lo": fit.lower68, "source_K_hi": fit.upper68,
+        "sed_erg_cm2_s": fit.k * conversion,
+        "sed_lo_erg_cm2_s": fit.lower68 * conversion,
+        "sed_hi_erg_cm2_s": fit.upper68 * conversion,
+        "sed_ul95_erg_cm2_s": fit.upper95 * conversion,
+        "sed_ul95_profile_erg_cm2_s": upper_profile * conversion,
+        "ts_value": fit.ts,
+    }))
+    result_frame["upper_limit_method"] = np.select(
+        [result_frame["plot_role"].eq("detection"), weak],
+        ["detection", "conditional Bayes 95%"],
+        default="profile 95%",
+    )
+    result_frame["restart_count"] = fit.restarted_optimizations
+    return result_frame

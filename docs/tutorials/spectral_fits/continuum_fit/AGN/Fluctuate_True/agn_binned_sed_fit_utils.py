@@ -29,6 +29,7 @@ class JointSEDFitResult:
     upper3sigma: np.ndarray | None = None
     bayes95: np.ndarray | None = None
     background_scale: float = 1.0
+    restarted_optimizations: int = 0
 
 
 class JointSEDTemplates:
@@ -128,9 +129,13 @@ class JointSEDTemplates:
         self, data, initial_k=None, profile_ts=False, intervals=False,
         background_free=False, background_scale_bounds=(1e-12, 5.0),
         calculate_upper3sigma=False,
-        calculate_upper95=False,
+        calculate_upper95=False, multistart_on_demand=False,
     ):
-        """Fit all K_i and optionally the background scale in one likelihood."""
+        """Fit all K_i and optionally the background scale in one likelihood.
+
+        Enable alternate starts when a fit fails or its projected gradient
+        indicates premature convergence. The Poisson objective is convex.
+        """
         data = np.asarray(data, dtype=float).ravel()
         if data.shape != self.background.shape or np.any(data < 0):
             raise ValueError("Data and background must match and be non-negative.")
@@ -177,16 +182,69 @@ class JointSEDTemplates:
             gradient = totals - templates @ (observed / expected)
             return value, gradient
 
-        optimum = minimize(
-            objective, x0, method="L-BFGS-B", jac=True, bounds=bounds,
-            options={"maxiter": 2000, "ftol": 1e-12, "gtol": 1e-6},
-        )
-        if not optimum.success:
-            optimum = minimize(
-                objective, optimum.x, method="SLSQP", jac=True, bounds=bounds,
-                options={"maxiter": 2000, "ftol": 1e-9},
+        restart_count = 0
+
+        def solve(function, start, fit_bounds, max_iterations):
+            nonlocal restart_count
+            options = {"maxiter": max_iterations, "ftol": 1e-12, "gtol": 1e-6}
+            candidate = minimize(
+                function, start, method="L-BFGS-B", jac=True,
+                bounds=fit_bounds, options=options,
             )
-        if not optimum.success:
+
+            def is_usable(result):
+                return result.success and np.isfinite(result.fun) and np.all(np.isfinite(result.x))
+
+            if multistart_on_demand:
+                lower, upper = np.asarray(fit_bounds, dtype=float).T
+
+                def converged(result):
+                    if not is_usable(result):
+                        return False
+                    _, gradient = function(result.x)
+                    tolerance = 1e-9 * (1 + np.abs(result.x))
+                    at_lower = (result.x <= lower + tolerance) & (gradient >= 0)
+                    at_upper = (result.x >= upper - tolerance) & (gradient <= 0)
+                    projected = np.where(at_lower | at_upper, 0, gradient)
+                    return np.linalg.norm(projected, ord=np.inf) <= 2e-3
+
+                if converged(candidate):
+                    return candidate
+                restart_count += 1
+                midpoint = np.clip(np.ones_like(start), lower, upper)
+                conservative = np.clip(0.1 * midpoint, lower, upper)
+                alternative_starts = (midpoint, conservative)
+                alternatives = [candidate]
+                for other_start in alternative_starts:
+                    alternatives.append(minimize(
+                        function, other_start, method="L-BFGS-B", jac=True,
+                        bounds=fit_bounds, options=options,
+                    ))
+                converged_fits = [result for result in alternatives if converged(result)]
+                if converged_fits:
+                    return min(converged_fits, key=lambda result: result.fun)
+                finite_fits = [result for result in alternatives
+                               if np.isfinite(result.fun) and np.all(np.isfinite(result.x))]
+                if finite_fits:
+                    candidate = min(finite_fits, key=lambda result: result.fun)
+                improved = minimize(
+                    function, candidate.x, method="SLSQP", jac=True, bounds=fit_bounds,
+                    options={"maxiter": max_iterations, "ftol": 1e-9},
+                )
+                usable_fits = [result for result in (*alternatives, improved) if is_usable(result)]
+                if usable_fits:
+                    return min(usable_fits, key=lambda result: result.fun)
+                return improved
+
+            if not is_usable(candidate):
+                candidate = minimize(
+                    function, candidate.x, method="SLSQP", jac=True, bounds=fit_bounds,
+                    options={"maxiter": max_iterations, "ftol": 1e-9},
+                )
+            return candidate
+
+        optimum = solve(objective, x0, bounds, 2000)
+        if not optimum.success or not np.isfinite(optimum.fun):
             raise RuntimeError(f"Joint BinnedSED fit failed: {optimum.message}")
         best = np.asarray(optimum.x, dtype=float)
         best_nll = float(objective(best)[0])
@@ -195,6 +253,7 @@ class JointSEDTemplates:
         result = JointSEDFitResult(
             k=k, scaled_k=best[:n_source], relative_nll=best_nll,
             background_scale=float(best[-1]) if background_free else 1.0,
+            restarted_optimizations=restart_count,
         )
         if not profile_ts and not intervals and not calculate_upper95:
             return result
@@ -213,17 +272,9 @@ class JointSEDTemplates:
                 value, gradient = objective(trial)
                 return value, gradient[other]
 
-            profiled = minimize(
-                other_objective, best[other], method="L-BFGS-B", jac=True,
-                bounds=[bounds[i] for i in np.flatnonzero(other)],
-                options={"maxiter": 500, "ftol": 1e-12, "gtol": 1e-6},
+            profiled = solve(
+                other_objective, best[other], [bounds[i] for i in np.flatnonzero(other)], 500,
             )
-            if not profiled.success:
-                profiled = minimize(
-                    other_objective, profiled.x, method="SLSQP", jac=True,
-                    bounds=[bounds[i] for i in np.flatnonzero(other)],
-                    options={"maxiter": 500, "ftol": 1e-9},
-                )
             if not profiled.success or not np.isfinite(profiled.fun):
                 raise RuntimeError(f"SED bin {local_index} profile failed: {profiled.message}")
             return float(profiled.fun)
@@ -267,6 +318,7 @@ class JointSEDTemplates:
             if calculate_upper3sigma:
                 upper3sigma[bin_index] = upper_root(9.0)
         result.ts = ts
+        result.restarted_optimizations = restart_count
         if intervals:
             result.lower68 = lower68
             result.upper68 = upper68
