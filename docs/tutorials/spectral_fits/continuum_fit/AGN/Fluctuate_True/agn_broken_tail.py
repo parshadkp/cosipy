@@ -30,7 +30,7 @@ from agn_fixed_case_sensitivity import (
 )
 
 PAPER_DIR = DEFAULT_OUTPUT_ROOT.parent
-TARGET_DELTA_TS = 13.22
+TARGET_DELTA_TS = 16.0
 BREAK_KEV = 500.0
 BREAK_TAG = f"{BREAK_KEV / 1000:g}".replace(".", "p") + "MeV"
 SCAN_DIR = DEFAULT_OUTPUT_ROOT / f"Case2_Broken_PL_{BREAK_TAG}"
