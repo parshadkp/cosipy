@@ -1,0 +1,500 @@
+"""Poisson response-folded fits for the NGC 4151 broken-power-law tail."""
+
+from functools import lru_cache
+from pathlib import Path
+import json
+import sys
+
+import astropy.units as u
+from astromodels import SmoothlyBrokenPowerLaw
+from iminuit import Minuit
+import numpy as np
+from numpy.polynomial.legendre import leggauss
+import pandas as pd
+from scipy.integrate import quad
+
+from agn_cosi_fit_utils import _hist_values
+from cosipy.response.integrals import get_integral_values
+
+sensitivity_dir = Path(__file__).resolve().parents[3] / "Sensitivity_calculator"
+if str(sensitivity_dir) not in sys.path:
+    sys.path.insert(0, str(sensitivity_dir))
+
+from agn_fixed_case_sensitivity import (
+    DEFAULT_OUTPUT_ROOT, _fit_specification, _make_shape, _write_histogram_overwrite,
+    prepare_case,
+)
+
+PAPER_DIR = DEFAULT_OUTPUT_ROOT.parent
+SCAN_DIR = DEFAULT_OUTPUT_ROOT / "Case2_Broken_PL"
+TARGET_DELTA_TS = 13.22
+BREAK_KEV = 1000.0
+LOW_PHOTON_INDEX = 1.0
+BREAK_SCALE = 0.1
+HIGH_INDEX_BOUNDS = (-5.0, 1.0)
+BACKGROUND_PSEUDOCOUNT = 1e-12
+FRACTION_BAND = (100.0, 10000.0)
+MEV_BAND = (1000.0, 5000.0)
+LOW_TAIL_BAND = (100.0, 400.0)
+FLUX_UNIT = u.keV**-1 * u.cm**-2 * u.s**-1
+KEV_TO_ERG = u.keV.to(u.erg)
+CASE_CUTOFFS = {"2A": 203.0, "2B": 1000.0}
+REFERENCE_TAIL_K = {"2A": 8.882653319852058e-7, "2B": 1.464415e-6}
+
+
+def prepare_broken_tail(case_label, exposure_months=24):
+    case = {
+        "case_tag": f"Case{case_label}_Broken_PL",
+        "description": f"NGC 4151 Case {case_label} with a 1 MeV non-thermal break",
+        "fit_pivot_keV": 200.0,
+        "longitude_deg": 155.077,
+        "latitude_deg": 75.063,
+        "fov_cut_deg": 60.0,
+        "primary": {
+            "kind": "cpl", "K": 0.12, "pivot_keV": 1.0, "index": -1.74,
+            "cutoff_keV": CASE_CUTOFFS[case_label], "fit_index_free": False,
+        },
+        "secondary": {"kind": "pl", "pivot_keV": 200.0, "index": -2.8,
+                      "K": REFERENCE_TAIL_K[case_label]},
+    }
+
+    responses = {}
+    prepared = prepare_case(
+        case, exposure_months=exposure_months, point_response_cache=responses
+    )
+
+    pivot = float(case["fit_pivot_keV"])
+    thermal = _make_shape(_fit_specification(case["primary"], pivot))
+    unbroken = _make_shape(_fit_specification(case["secondary"], pivot))
+    injected_index = unbroken.index.value
+
+
+    def energy_flux(shape, band):
+        integral, _ = quad(
+            lambda energy: energy * shape.evaluate_at(energy),
+            *band, epsabs=0, epsrel=1e-8,
+        )
+        return integral * KEV_TO_ERG
+
+
+    thermal_flux = energy_flux(thermal, FRACTION_BAND)
+    reference_tail_flux = energy_flux(unbroken, FRACTION_BAND)
+
+    fit_response = responses["fit"]
+    injected_response = responses["injection"]
+    em_edges = fit_response.axes["Em"].edges.to_value(u.keV)
+    ei_edges = fit_response.axes["Ei"].edges.to_value(u.keV)
+    np.testing.assert_allclose(em_edges[[0, -1]], FRACTION_BAND, rtol=0, atol=0.01)
+    background_counts = _hist_values(prepared["background_expectation"]).ravel()
+
+
+    def inject(shape):
+        counts_3m = injected_response.get_expectation(shape)
+        return _hist_values(counts_3m).ravel() * prepared["exposure_multiplier"]
+
+
+    thermal_counts = inject(thermal)
+
+    # This continuum response is unpolarized and ordered Ei, Em, Phi, PsiChi.
+    if list(fit_response.axes.labels) != ["Ei", "Em", "Phi", "PsiChi"]:
+        raise ValueError(f"Unexpected fit response axes: {fit_response.axes.labels}")
+    response_matrix = np.ascontiguousarray(
+        _hist_values(fit_response).reshape(len(ei_edges) - 1, -1).T
+    )
+    if response_matrix.shape[0] != background_counts.size:
+        raise ValueError("The fit response and data do not cover the same CDS bins.")
+
+    nodes, weights = leggauss(64)
+    half_width = 0.5 * np.diff(ei_edges)
+    centers = 0.5 * (ei_edges[1:] + ei_edges[:-1])
+    quad_energy = centers[:, None] + half_width[:, None] * nodes
+    quad_weights = half_width[:, None] * weights
+
+    thermal_index = thermal.index.value
+    thermal_k = thermal.K.value
+    log_injected_cutoff = np.log(thermal.xc.value)
+    photon_power = thermal_k * (quad_energy / pivot) ** thermal_index
+    weighted_thermal = quad_weights * photon_power
+
+
+    def broken_basis(energies, broken):
+        # The astromodels smooth broken power law has log flux linear in beta
+        # when K, pivot, break, smoothness, and the low-energy index are fixed.
+        base = broken.evaluate_at(energies, beta=injected_index)
+        shifted = broken.evaluate_at(energies, beta=injected_index + 0.1)
+        broken.beta.value = injected_index
+        return base, np.log(shifted / base) / 0.1
+
+
+    def make_template(break_kev):
+        broken = SmoothlyBrokenPowerLaw(
+            K=unbroken.K.value, pivot=pivot, beta=injected_index,
+            break_energy=break_kev, break_scale=BREAK_SCALE,
+        )
+        # Relax the library default lower bound before setting the fixed index.
+        broken.alpha.min_value = min(broken.alpha.min_value, -LOW_PHOTON_INDEX)
+        broken.alpha.value = -LOW_PHOTON_INDEX
+        broken.alpha.fix = True
+        broken.break_energy.fix = True
+        broken.K.unit = FLUX_UNIT
+        broken.pivot.unit = u.keV
+        broken.break_energy.unit = u.keV
+        # Use a common reference 0.1–10 MeV flux to condition the scale parameter.
+        broken.K.value *= reference_tail_flux / energy_flux(broken, FRACTION_BAND)
+        basis, log_slope = broken_basis(quad_energy.ravel(), broken)
+        weighted_tail = quad_weights * basis.reshape(quad_energy.shape)
+        np.testing.assert_allclose(
+            weighted_tail.sum(axis=1), get_integral_values(broken, ei_edges),
+            rtol=2e-4, atol=0,
+        )
+        return {
+            "shape": broken,
+            "counts": inject(broken),
+            "weighted_tail": weighted_tail,
+            "log_slope": log_slope.reshape(quad_energy.shape),
+            "reference_mev_flux": energy_flux(broken, MEV_BAND),
+            "low_energy_tail_share": energy_flux(broken, LOW_TAIL_BAND) / reference_tail_flux,
+        }
+
+
+    def thermal_weights(log_cutoff):
+        argument = quad_energy / np.exp(log_cutoff)
+        values = weighted_thermal * np.exp(-argument)
+        return values.sum(axis=1), (values * argument).sum(axis=1)
+
+
+    def tail_weights(index, template):
+        log_slope = template["log_slope"]
+        values = template["weighted_tail"] * np.exp((index - injected_index) * log_slope)
+        return values.sum(axis=1), (values * log_slope).sum(axis=1)
+
+
+    np.testing.assert_allclose(
+        thermal_weights(log_injected_cutoff)[0],
+        get_integral_values(thermal, ei_edges),
+        rtol=1e-7, atol=0,
+    )
+    fit_background = background_counts + BACKGROUND_PSEUDOCOUNT
+    background_sum = fit_background.sum()
+    response_sum = response_matrix.sum(axis=0)
+    reference_weights = thermal_weights(log_injected_cutoff)[0]
+    BG_STEP = 1e-3  # Fit order-unity changes in background scale in units of 0.001.
+    PARAMETER_NAMES = ("thermal_scale", "log_cutoff", "background_shift", "tail_scale", "tail_index")
+    PARAMETER_LIMITS = (
+        (1e-10 / thermal_k, 1.0 / thermal_k),
+        (np.log(100.0), np.log(10000.0)),
+        (-999.999, 4000.0),
+        (0.0, None),
+        HIGH_INDEX_BOUNDS,
+    )
+
+
+    def fit_realization(fraction, template, *, rng=None, counts=None):
+        if not 0 <= fraction < 1:
+            raise ValueError("The injected non-thermal fraction must lie in [0, 1).")
+        injected_scale = (fraction / (1 - fraction)) * thermal_flux / reference_tail_flux
+        expectation = background_counts + thermal_counts + injected_scale * template["counts"]
+        if counts is None:
+            counts = expectation if rng is None else rng.poisson(expectation)
+        active = counts > 0
+        area = response_matrix[active]
+        bkg = fit_background[active]
+        observed = counts[active]
+        reference_mu = bkg + area @ reference_weights
+
+        @lru_cache(maxsize=1)
+        def evaluate(thermal_scale, log_cutoff, background_shift, tail_scale, tail_index):
+            bkg_scale = 1 + BG_STEP * background_shift
+            primary, d_primary = thermal_weights(log_cutoff)
+            secondary, d_secondary = tail_weights(tail_index, template)
+            photon_weights = thermal_scale * primary + tail_scale * secondary
+            mu = bkg_scale * bkg + area @ photon_weights
+            nll = (
+                BG_STEP * background_shift * background_sum
+                + response_sum @ (photon_weights - reference_weights)
+                - observed @ np.log(mu / reference_mu)
+            )
+            ratio = observed / mu
+            gradient = response_sum - ratio @ area
+            return nll, (
+                gradient @ primary,
+                thermal_scale * (gradient @ d_primary),
+                BG_STEP * (background_sum - ratio @ bkg),
+                gradient @ secondary,
+                tail_scale * (gradient @ d_secondary),
+            )
+
+        def optimize(start, *, thermal_only):
+            fit = Minuit(
+                lambda *parameters: evaluate(*parameters)[0],
+                *start,
+                grad=lambda *parameters: evaluate(*parameters)[1],
+                name=PARAMETER_NAMES,
+            )
+            fit.errordef = Minuit.LIKELIHOOD
+            fit.limits = PARAMETER_LIMITS
+            fit.errors = (0.03, 0.1, 1.0, 0.1, 0.15)
+            fit.tol = 0.01
+            if thermal_only:
+                fit.fixed["tail_scale"] = True
+                fit.fixed["tail_index"] = True
+            fit.migrad()
+            if not fit.valid:
+                fit.simplex()
+                fit.migrad()
+            return fit
+
+        null = optimize([1, log_injected_cutoff, 0, 0, injected_index], thermal_only=True)
+        if not null.valid:
+            raise RuntimeError(f"Thermal fit did not converge at f_nt={fraction:.5f}.")
+        starts = (
+            (1, log_injected_cutoff, 0, max(injected_scale, 0.05), injected_index),
+            (*list(null.values)[:3], max(injected_scale, 0.05), injected_index),
+        )
+        alternatives = [optimize(start, thermal_only=False) for start in starts]
+        valid = [result for result in alternatives if result.valid]
+        if not valid:
+            raise RuntimeError(f"Hybrid fit did not converge at f_nt={fraction:.5f}.")
+        alternative = min(valid, key=lambda result: result.fval)
+        return {
+            "f_nt": float(fraction),
+            "injected_scale": injected_scale,
+            "counts": counts,
+            "tail_flux_0p1_10_MeV": injected_scale * reference_tail_flux,
+            "tail_flux_1_5_MeV": injected_scale * template["reference_mev_flux"],
+            "delta_ts": max(0.0, 2 * (null.fval - alternative.fval)),
+            "thermal_fit": null,
+            "hybrid_fit": alternative,
+        }
+
+    def spectral_band(fit, template, energies):
+        values = np.asarray(list(fit.values), dtype=float)
+        thermal_scale, log_cutoff, background_shift, tail_scale, tail_index = values
+        primary, d_primary = thermal_weights(log_cutoff)
+        secondary, d_secondary = tail_weights(tail_index, template)
+        expectation = (
+            (1 + BG_STEP * background_shift) * fit_background
+            + response_matrix @ (thermal_scale * primary + tail_scale * secondary)
+        )
+        derivatives = response_matrix @ np.column_stack((
+            primary, thermal_scale * d_primary, secondary, tail_scale * d_secondary,
+        ))
+        jacobian = np.column_stack((
+            derivatives[:, :2], BG_STEP * fit_background, derivatives[:, 2:],
+        ))
+        # The singular values of J / sqrt(mu) give the inverse Poisson information
+        # without finite-differencing the large absolute count likelihood.
+        _, singular_values, right_vectors = np.linalg.svd(
+            jacobian / np.sqrt(expectation[:, None]), full_matrices=False
+        )
+        if singular_values[-1] <= np.finfo(float).eps * singular_values[0]:
+            raise RuntimeError("The expected Poisson information is singular at this fit.")
+        covariance = (right_vectors.T / singular_values**2) @ right_vectors
+        draws = np.random.default_rng(4151).multivariate_normal(
+            values, covariance, size=16000, check_valid="raise"
+        )
+        inside = np.ones(len(draws), dtype=bool)
+        for column, (lo, hi) in enumerate(PARAMETER_LIMITS):
+            if lo is not None:
+                inside &= draws[:, column] >= lo
+            if hi is not None:
+                inside &= draws[:, column] <= hi
+        draws = draws[inside]
+        if len(draws) < 1000:
+            raise RuntimeError(f"Only {len(draws)} covariance draws are within bounds.")
+
+        reference_tail, log_slope = broken_basis(energies, template["shape"])
+        sample_total = (
+            draws[:, 0, None] * thermal_k * (energies / pivot)**thermal_index
+            * np.exp(-energies / np.exp(draws[:, 1, None]))
+            + draws[:, 3, None] * reference_tail
+            * np.exp((draws[:, 4, None] - injected_index) * log_slope)
+        ) * (energies**2 * KEV_TO_ERG)
+        return values, np.quantile(sample_total, (0.16, 0.84), axis=0), len(draws)
+
+
+    template = make_template(BREAK_KEV)
+    return {
+        "prepared": prepared, "thermal": thermal, "template": template,
+        "thermal_flux": thermal_flux, "reference_tail_flux": reference_tail_flux,
+        "nominal_counts": background_counts + thermal_counts,
+        "fit": lambda fraction, **kwargs: fit_realization(fraction, template, **kwargs),
+        "band": lambda result, energies: spectral_band(result, template, energies),
+    }
+
+
+def scan_poisson_group(analysis, case_label, anchor, n_trials, seed, grid=None):
+    """Fit draws at one fraction and evaluate Poisson weights at neighboring fractions."""
+    template = analysis["template"]
+    counts_per_scale = template["counts"]
+    scale_per_odds = analysis["thermal_flux"] / analysis["reference_tail_flux"]
+    anchor_scale = scale_per_odds * anchor / (1 - anchor)
+    mean = analysis["nominal_counts"] + anchor_scale * counts_per_scale
+    visible = counts_per_scale > 0
+    grid = np.arange(1, 1500, dtype=float) / 2000 if grid is None else np.asarray(grid)
+    changes = scale_per_odds * grid / (1 - grid) - anchor_scale
+    precision = np.sum(counts_per_scale[visible]**2 / mean[visible])
+    relative_ess = np.exp(-precision * changes**2)
+    supported = relative_ess >= 0.25
+    changes, grid, relative_ess = changes[supported], grid[supported], relative_ess[supported]
+    kernel = np.log1p(
+        (counts_per_scale[visible] / mean[visible])[:, None] * changes
+    ).T.copy()
+    count_shift = changes * counts_per_scale.sum()
+
+    SCAN_DIR.mkdir(parents=True, exist_ok=True)
+    filename = SCAN_DIR / f"case{case_label}_poisson_{anchor:.4f}_seed{seed}.npz"
+    statistics, log_weights = [], []
+    if filename.is_file():
+        with np.load(filename) as saved:
+            np.testing.assert_allclose(saved["grid"], grid, rtol=0, atol=1e-12)
+            statistics.extend(saved["ts"])
+            log_weights.extend(saved["log_weights"])
+    if len(statistics) > n_trials:
+        raise ValueError(f"{filename} contains more than the requested {n_trials} trials.")
+    seeds = np.random.SeedSequence([4151, 1000, 20261218, int(seed)]).spawn(n_trials)
+    first_trial = len(statistics)
+    for trial_index, trial_seed in enumerate(seeds[first_trial:], start=first_trial + 1):
+        counts = np.random.default_rng(trial_seed).poisson(mean)
+        statistics.append(analysis["fit"](anchor, counts=counts)["delta_ts"])
+        log_weights.append(kernel @ counts[visible].astype(float) - count_shift)
+        if trial_index % 10 == 0 or trial_index == n_trials:
+            staged = filename.with_name(f".{filename.name}.tmp.npz")
+            np.savez(staged, grid=grid, ts=statistics, log_weights=log_weights,
+                     relative_ess=relative_ess, anchor=anchor)
+            staged.replace(filename)
+            print(f"Case {case_label} at {anchor:.2%}: {trial_index}/{n_trials} trials")
+    return filename
+
+
+def find_poisson_crossing(filenames):
+    """Estimate where the probability to exceed the benchmark first reaches 50%."""
+    groups = []
+    for filename in filenames:
+        with np.load(filename) as sample:
+            weights = np.exp(sample["log_weights"] - sample["log_weights"].max(axis=0))
+            passed = sample["ts"] >= TARGET_DELTA_TS
+            effective_size = weights.sum(axis=0)**2 / (weights**2).sum(axis=0)
+            relative_ess = sample["relative_ess"]
+            good = (effective_size >= len(passed) / 3) & (relative_ess >= 1 / 3)
+            groups.append(pd.DataFrame({
+                "fraction": np.round(sample["grid"][good], 7),
+                "weight": relative_ess[good] * len(passed),
+                "pass_probability": (passed @ weights[:, good]) / weights[:, good].sum(axis=0),
+            }))
+    scan = pd.concat(groups, ignore_index=True)
+    scan["weighted_pass_probability"] = scan["weight"] * scan["pass_probability"]
+    scan = scan.groupby("fraction", as_index=False)[["weight", "weighted_pass_probability"]].sum()
+    scan["pass_probability"] = scan["weighted_pass_probability"] / scan["weight"]
+    rates = scan["pass_probability"].to_numpy()
+    candidates = np.flatnonzero((rates[:-1] < .5) & (rates[1:] >= .5))
+    if rates.size < 2 or rates[0] >= .5 or not candidates.size:
+        raise RuntimeError("The tested Poisson groups do not bracket the 50% crossing. "
+                           "Add an anchor on the missing side and rerun the scan.")
+    i = int(candidates[0])
+    bracket = scan["fraction"].iloc[i:i+2].to_numpy()
+    return float(np.interp(.5, rates[i:i+2], bracket)), scan, bracket
+
+
+def representative_seed(analysis, filenames, fraction):
+    """Choose a matched-flux trial near the estimated median at the crossing."""
+    nearest = None
+    for filename in filenames:
+        with np.load(filename) as sample:
+            if nearest is None or abs(float(sample["anchor"]) - fraction) < nearest[0]:
+                nearest = (
+                    abs(float(sample["anchor"]) - fraction), filename, sample["ts"],
+                    sample["grid"], sample["log_weights"],
+                )
+    _, filename, statistics, grid, log_weights = nearest
+    column = int(np.argmin(abs(grid - fraction)))
+    weight = np.exp(log_weights[:, column] - log_weights[:, column].max())
+    order = np.argsort(statistics)
+    cdf = np.cumsum(weight[order]) / weight.sum()
+    middle = int(np.searchsorted(cdf, .5))
+    candidates = order[max(0, middle - 5):middle + 6]
+    seed_tag = int(filename.stem.rsplit("seed", 1)[1])
+    seeds = np.random.SeedSequence([4151, 1000, 20261218, seed_tag]).spawn(len(statistics))
+    anchor = float(filename.stem.split("_poisson_")[1].split("_")[0])
+    matched = []
+    for index in candidates:
+        seed = seeds[int(index)]
+        counts = matched_poisson_counts(analysis, fraction, anchor, seed)
+        distance = abs(analysis["fit"](fraction, counts=counts)["delta_ts"] - TARGET_DELTA_TS)
+        matched.append((distance, int(index)))
+    _, index = min(matched)
+    return seeds[index], f"{seed_tag}-{index + 1}", anchor
+
+
+def matched_poisson_counts(analysis, fraction, anchor, seed):
+    """Couple an anchor draw to the target flux while preserving Poisson marginals."""
+    per_odds = analysis["thermal_flux"] / analysis["reference_tail_flux"]
+    tail = analysis["template"]["counts"]
+    baseline = analysis["nominal_counts"]
+    anchor_mean = baseline + per_odds * anchor / (1 - anchor) * tail
+    target_mean = baseline + per_odds * fraction / (1 - fraction) * tail
+    anchor_counts = np.random.default_rng(seed).poisson(anchor_mean)
+    independent = np.random.default_rng(
+        np.random.SeedSequence(seed.entropy, spawn_key=(*seed.spawn_key, 1))
+    )
+    if fraction >= anchor:
+        return anchor_counts + independent.poisson(target_mean - anchor_mean)
+    retention = np.divide(target_mean, anchor_mean, out=np.zeros_like(target_mean),
+                          where=anchor_mean > 0)
+    return independent.binomial(anchor_counts, retention)
+
+
+def save_representative_case(analysis, case_label, fraction, seed, seed_label,
+                             *, exposure_months=24, bracket=None, seed_anchor=None):
+    """Save the injected and observed count histograms and refit the saved trial."""
+    template = analysis["template"]
+    reference = analysis["reference_tail_flux"]
+    scale = fraction / (1 - fraction) * analysis["thermal_flux"] / reference
+    histogram_shape = _hist_values(analysis["prepared"]["source_expectation"]).shape
+    background = analysis["prepared"]["background_expectation"]
+    thermal_counts = analysis["nominal_counts"] - _hist_values(background).ravel()
+    source_counts = (thermal_counts + scale * template["counts"]).reshape(histogram_shape)
+    hist = analysis["prepared"]["source_expectation"].copy()
+    hist[:] = source_counts
+    expected = hist + background
+    if seed_anchor is None:
+        counts = np.random.default_rng(seed).poisson(_hist_values(expected).ravel())
+    else:
+        counts = matched_poisson_counts(analysis, fraction, seed_anchor, seed)
+    result = analysis["fit"](fraction, counts=counts)
+    observed = expected.copy()
+    observed[:] = counts.reshape(histogram_shape)
+
+    SCAN_DIR.mkdir(parents=True, exist_ok=True)
+    stem = f"NGC4151_Case{case_label}_BrokenPL_1MeV_{exposure_months}months"
+    source_path = SCAN_DIR / f"{stem}_source.hdf5"
+    observed_path = SCAN_DIR / f"{stem}_seed{seed_label}.hdf5"
+    _write_histogram_overwrite(hist, source_path)
+    _write_histogram_overwrite(observed, observed_path)
+
+    tail = template["shape"]
+    fit = result["hybrid_fit"]
+    manifest = {
+        "case": case_label, "exposure_months": exposure_months,
+        "thermal_cutoff_keV": CASE_CUTOFFS[case_label], "break_keV": BREAK_KEV,
+        "photon_index_low": LOW_PHOTON_INDEX, "photon_index_high": 2.8,
+        "break_scale": BREAK_SCALE, "pivot_keV": 200.0,
+        "target_delta_ts": TARGET_DELTA_TS, "target_pass_probability": 0.5,
+        "f_nt_0p1_10_MeV": fraction,
+        "tail_K_200keV": scale * float(tail.evaluate_at(200.0)),
+        "tail_dnde_1MeV": scale * float(tail.evaluate_at(1000.0)),
+        "tail_to_thermal_200keV": scale * float(tail.evaluate_at(200.0)) / float(analysis["thermal"].evaluate_at(200.0)),
+        "tail_flux_0p1_10_MeV": result["tail_flux_0p1_10_MeV"],
+        "tail_flux_1_5_MeV": result["tail_flux_1_5_MeV"],
+        "tail_share_0p1_0p4_MeV": template["low_energy_tail_share"],
+        "representative_trial": seed_label, "representative_delta_ts": result["delta_ts"],
+        "thermal_only_cutoff_keV": float(np.exp(result["thermal_fit"].values["log_cutoff"])),
+        "hybrid_thermal_cutoff_keV": float(np.exp(fit.values["log_cutoff"])),
+        "hybrid_upper_photon_index": float(-fit.values["tail_index"]),
+        "source_expectation_file": str(source_path), "median_data_file": str(observed_path),
+    }
+    if bracket is not None:
+        manifest["lowest_bracket_f_nt"], manifest["highest_bracket_f_nt"] = map(float, bracket)
+    filename = SCAN_DIR / f"{stem}.json"
+    filename.write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n")
+    return manifest, result
