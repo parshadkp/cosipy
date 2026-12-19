@@ -53,3 +53,9 @@ For an unbroken Case 2 reference at 13.22, run
 `NGC4151_Paper_Plots_TH_NTH_Fluctuate_True.ipynb`. Its output filenames
 identify the unbroken reference. NGC 1068's manuscript figures use the
 separate flux-based detectability calculation.
+
+To regenerate the NGC 1068 flux–TS inputs used by the detectability heatmaps,
+run `docs/tutorials/source_injector/Point_source_flux_significance_NGC1068_Asimov.ipynb`.
+It exports the energy-flux CSVs for 128 and 400 keV under `data/NGC1068_flux`.
+This is a source-detection statistic for a fixed spectrum and does not use
+the added-component benchmark.
