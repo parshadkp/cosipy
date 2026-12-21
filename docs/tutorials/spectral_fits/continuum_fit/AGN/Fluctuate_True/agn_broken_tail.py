@@ -1,4 +1,4 @@
-"""Poisson response-folded fits for the NGC 4151 broken-power-law tail."""
+"""Poisson response-folded fits for the NGC 4151 power-law tails."""
 
 from copy import deepcopy
 from functools import lru_cache
@@ -47,10 +47,11 @@ CASE_CUTOFFS = {"2A": 203.0, "2B": 1000.0}
 REFERENCE_TAIL_K = {"2A": 8.882653319852058e-7, "2B": 1.464415e-6}
 
 
-def prepare_broken_tail(case_label, exposure_months=24):
+def prepare_broken_tail(case_label, exposure_months=24, *, power_law=False):
+    """Prepare the Case 2 fits, using a simple tail power law for the detectability scan."""
     case = {
         "case_tag": f"Case{case_label}_Broken_PL",
-        "description": f"NGC 4151 Case {case_label} with a {BREAK_KEV / 1000:g} MeV non-thermal break",
+        "description": f"NGC 4151 Case {case_label} with a non-thermal tail",
         "fit_pivot_keV": 200.0,
         "longitude_deg": 155.077,
         "latitude_deg": 75.063,
@@ -122,43 +123,57 @@ def prepare_broken_tail(case_label, exposure_months=24):
     weighted_thermal = quad_weights * photon_power
 
 
-    def broken_basis(energies, broken):
+    def tail_basis(energies, shape):
+        if power_law:
+            return shape.evaluate_at(energies), np.log(energies / pivot)
+        broken = shape
         # The astromodels smooth broken power law has log flux linear in beta
         # when K, pivot, break, smoothness, and the low-energy index are fixed.
-        base = broken.evaluate_at(energies, beta=injected_index)
-        shifted = broken.evaluate_at(energies, beta=injected_index + 0.1)
-        broken.beta.value = injected_index
-        return base, np.log(shifted / base) / 0.1
+        index = broken.beta.value
+        step = 0.1 if index + 0.1 <= broken.beta.max_value else -0.1
+        base = broken.evaluate_at(energies)
+        shifted = broken.evaluate_at(energies, beta=index + step)
+        broken.beta.value = index
+        return base, np.log(shifted / base) / step
 
 
-    def make_template(break_kev):
-        broken = SmoothlyBrokenPowerLaw(
-            K=unbroken.K.value, pivot=pivot, beta=injected_index,
-            break_energy=break_kev, break_scale=BREAK_SCALE,
-        )
-        # Relax the library default lower bound before setting the fixed index.
-        broken.alpha.min_value = min(broken.alpha.min_value, -LOW_PHOTON_INDEX)
-        broken.alpha.value = -LOW_PHOTON_INDEX
-        broken.alpha.fix = True
-        broken.break_energy.fix = True
-        broken.K.unit = FLUX_UNIT
-        broken.pivot.unit = u.keV
-        broken.break_energy.unit = u.keV
+    @lru_cache(maxsize=24)
+    def make_template(photon_index):
+        index = -photon_index
+        if power_law:
+            tail = deepcopy(unbroken)
+            tail.index.bounds = HIGH_INDEX_BOUNDS
+            tail.index.value = index
+        else:
+            tail = SmoothlyBrokenPowerLaw(
+                K=unbroken.K.value, pivot=pivot, beta=injected_index,
+                break_energy=BREAK_KEV, break_scale=BREAK_SCALE,
+            )
+            tail.alpha.min_value = min(tail.alpha.min_value, -LOW_PHOTON_INDEX)
+            tail.alpha.value = -LOW_PHOTON_INDEX
+            tail.beta.bounds = HIGH_INDEX_BOUNDS
+            tail.beta.value = index
+            tail.alpha.fix = True
+            tail.break_energy.fix = True
+            tail.K.unit = FLUX_UNIT
+            tail.pivot.unit = u.keV
+            tail.break_energy.unit = u.keV
         # Use a common reference 0.1–10 MeV flux to condition the scale parameter.
-        broken.K.value *= reference_tail_flux / energy_flux(broken, FRACTION_BAND)
-        basis, log_slope = broken_basis(quad_energy.ravel(), broken)
+        tail.K.value *= reference_tail_flux / energy_flux(tail, FRACTION_BAND)
+        basis, log_slope = tail_basis(quad_energy.ravel(), tail)
         weighted_tail = quad_weights * basis.reshape(quad_energy.shape)
         np.testing.assert_allclose(
-            weighted_tail.sum(axis=1), get_integral_values(broken, ei_edges),
+            weighted_tail.sum(axis=1), get_integral_values(tail, ei_edges),
             rtol=2e-4, atol=0,
         )
         return {
-            "shape": broken,
-            "counts": inject(broken),
+            "shape": tail,
+            "index": index,
+            "counts": inject(tail),
             "weighted_tail": weighted_tail,
             "log_slope": log_slope.reshape(quad_energy.shape),
-            "reference_mev_flux": energy_flux(broken, MEV_BAND),
-            "low_energy_tail_share": energy_flux(broken, LOW_TAIL_BAND) / reference_tail_flux,
+            "reference_mev_flux": energy_flux(tail, MEV_BAND),
+            "low_energy_tail_share": energy_flux(tail, LOW_TAIL_BAND) / reference_tail_flux,
         }
 
 
@@ -170,7 +185,7 @@ def prepare_broken_tail(case_label, exposure_months=24):
 
     def tail_weights(index, template):
         log_slope = template["log_slope"]
-        values = template["weighted_tail"] * np.exp((index - injected_index) * log_slope)
+        values = template["weighted_tail"] * np.exp((index - template["index"]) * log_slope)
         return values.sum(axis=1), (values * log_slope).sum(axis=1)
 
 
@@ -249,12 +264,13 @@ def prepare_broken_tail(case_label, exposure_months=24):
                 fit.migrad()
             return fit
 
-        null = optimize([1, log_injected_cutoff, 0, 0, injected_index], thermal_only=True)
+        template_index = template["index"]
+        null = optimize([1, log_injected_cutoff, 0, 0, template_index], thermal_only=True)
         if not null.valid:
             raise RuntimeError(f"Thermal fit did not converge at f_nt={fraction:.5f}.")
         starts = (
-            (1, log_injected_cutoff, 0, max(injected_scale, 0.05), injected_index),
-            (*list(null.values)[:3], max(injected_scale, 0.05), injected_index),
+            (1, log_injected_cutoff, 0, max(injected_scale, 0.05), template_index),
+            (*list(null.values)[:3], max(injected_scale, 0.05), template_index),
         )
         alternatives = [optimize(start, thermal_only=False) for start in starts]
         valid = [result for result in alternatives if result.valid]
@@ -264,6 +280,7 @@ def prepare_broken_tail(case_label, exposure_months=24):
         return {
             "f_nt": float(fraction),
             "injected_scale": injected_scale,
+            "template": template,
             "counts": counts,
             "tail_flux_0p1_10_MeV": injected_scale * reference_tail_flux,
             "tail_flux_1_5_MeV": injected_scale * template["reference_mev_flux"],
@@ -308,24 +325,34 @@ def prepare_broken_tail(case_label, exposure_months=24):
         if len(draws) < 1000:
             raise RuntimeError(f"Only {len(draws)} covariance draws are within bounds.")
 
-        reference_tail, log_slope = broken_basis(energies, template["shape"])
+        reference_tail, log_slope = tail_basis(energies, template["shape"])
         sample_total = (
             draws[:, 0, None] * thermal_k * (energies / pivot)**thermal_index
             * np.exp(-energies / np.exp(draws[:, 1, None]))
             + draws[:, 3, None] * reference_tail
-            * np.exp((draws[:, 4, None] - injected_index) * log_slope)
+            * np.exp((draws[:, 4, None] - template["index"]) * log_slope)
         ) * (energies**2 * KEV_TO_ERG)
         return values, np.quantile(sample_total, (0.16, 0.84), axis=0), len(draws)
 
 
-    template = make_template(BREAK_KEV)
+    template = make_template(-injected_index)
+
+    def fit(fraction, *, upper_photon_index=None, rng=None, counts=None):
+        """Fit the expected or realized counts for the specified injected tail."""
+        fit_template = template
+        if upper_photon_index is not None:
+            if not -HIGH_INDEX_BOUNDS[1] <= upper_photon_index <= -HIGH_INDEX_BOUNDS[0]:
+                raise ValueError("The injected upper photon index must lie within the fitted bounds.")
+            fit_template = make_template(upper_photon_index)
+        return fit_realization(fraction, fit_template, rng=rng, counts=counts)
+
     return {
         "prepared": prepared, "thermal": thermal, "template": template,
         "thermal_flux": thermal_flux, "reference_tail_flux": reference_tail_flux,
         "nominal_counts": background_counts + thermal_counts,
         "response_matrix": response_matrix, "fit_background": fit_background,
         "raw_background": background_counts, "bg_step": BG_STEP, "ei_edges": ei_edges,
-        "fit": lambda fraction, **kwargs: fit_realization(fraction, template, **kwargs),
+        "fit": fit,
         "band": lambda result, energies: spectral_band(result, template, energies),
     }
 
@@ -515,11 +542,12 @@ def fitted_components(analysis, result):
     """Build the fitted shapes used for plotting and for the response-bin SED."""
     fit = result["hybrid_fit"]
     thermal = deepcopy(analysis["thermal"])
-    tail = deepcopy(analysis["template"]["shape"])
+    tail = deepcopy(result.get("template", analysis["template"])["shape"])
     thermal.K.value *= fit.values["thermal_scale"]
     thermal.xc.value = np.exp(fit.values["log_cutoff"])
     tail.K.value *= fit.values["tail_scale"]
-    tail.beta.value = fit.values["tail_index"]
+    index = tail.beta if isinstance(tail, SmoothlyBrokenPowerLaw) else tail.index
+    index.value = fit.values["tail_index"]
     return thermal, tail
 
 
