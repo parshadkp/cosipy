@@ -47,8 +47,9 @@ CASE_CUTOFFS = {"2A": 203.0, "2B": 1000.0}
 REFERENCE_TAIL_K = {"2A": 8.882653319852058e-7, "2B": 1.464415e-6}
 
 
-def prepare_broken_tail(case_label, exposure_months=24, *, power_law=False):
-    """Prepare the Case 2 fits, using a simple tail power law for the detectability scan."""
+def prepare_broken_tail(case_label, exposure_months=24, *, power_law=False,
+                        low_photon_index=LOW_PHOTON_INDEX):
+    """Prepare the Case 2 fits with a fixed lower index for a broken tail."""
     case = {
         "case_tag": f"Case{case_label}_Broken_PL",
         "description": f"NGC 4151 Case {case_label} with a non-thermal tail",
@@ -149,8 +150,8 @@ def prepare_broken_tail(case_label, exposure_months=24, *, power_law=False):
                 K=unbroken.K.value, pivot=pivot, beta=injected_index,
                 break_energy=BREAK_KEV, break_scale=BREAK_SCALE,
             )
-            tail.alpha.min_value = min(tail.alpha.min_value, -LOW_PHOTON_INDEX)
-            tail.alpha.value = -LOW_PHOTON_INDEX
+            tail.alpha.min_value = min(tail.alpha.min_value, -low_photon_index)
+            tail.alpha.value = -low_photon_index
             tail.beta.bounds = HIGH_INDEX_BOUNDS
             tail.beta.value = index
             tail.alpha.fix = True
@@ -511,7 +512,7 @@ def save_representative_case(analysis, case_label, fraction, seed, seed_label,
     manifest = {
         "case": case_label, "exposure_months": exposure_months,
         "thermal_cutoff_keV": CASE_CUTOFFS[case_label], "break_keV": BREAK_KEV,
-        "photon_index_low": LOW_PHOTON_INDEX, "photon_index_high": 2.8,
+        "photon_index_low": float(-tail.alpha.value), "photon_index_high": float(-tail.beta.value),
         "break_scale": BREAK_SCALE, "pivot_keV": 200.0,
         "target_delta_ts": TARGET_DELTA_TS, "target_pass_probability": 0.5,
         "f_nt_0p1_10_MeV": fraction,
