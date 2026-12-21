@@ -48,8 +48,8 @@ REFERENCE_TAIL_K = {"2A": 8.882653319852058e-7, "2B": 1.464415e-6}
 
 
 def prepare_broken_tail(case_label, exposure_months=24, *, power_law=False,
-                        low_photon_index=LOW_PHOTON_INDEX):
-    """Prepare the Case 2 fits with a fixed lower index for a broken tail."""
+                        low_photon_index=LOW_PHOTON_INDEX, positive_background_only=False):
+    """Prepare Case 2 fits, optionally restricting likelihood support to positive raw background."""
     case = {
         "case_tag": f"Case{case_label}_Broken_PL",
         "description": f"NGC 4151 Case {case_label} with a non-thermal tail",
@@ -196,8 +196,14 @@ def prepare_broken_tail(case_label, exposure_months=24, *, power_law=False,
         rtol=1e-7, atol=0,
     )
     fit_background = background_counts + BACKGROUND_PSEUDOCOUNT
-    background_sum = fit_background.sum()
-    response_sum = response_matrix.sum(axis=0)
+    fit_support = (background_counts > 0 if positive_background_only
+                   else np.ones(background_counts.shape, dtype=bool))
+    if not np.any(fit_support):
+        raise ValueError("No detector cells have positive template background.")
+    supported_background = fit_background[fit_support] if positive_background_only else fit_background
+    supported_response = response_matrix[fit_support] if positive_background_only else response_matrix
+    background_sum = supported_background.sum()
+    response_sum = supported_response.sum(axis=0)
     reference_weights = thermal_weights(log_injected_cutoff)[0]
     BG_STEP = 1e-3  # Fit order-unity changes in background scale in units of 0.001.
     PARAMETER_NAMES = ("thermal_scale", "log_cutoff", "background_shift", "tail_scale", "tail_index")
@@ -217,7 +223,7 @@ def prepare_broken_tail(case_label, exposure_months=24, *, power_law=False,
         expectation = background_counts + thermal_counts + injected_scale * template["counts"]
         if counts is None:
             counts = expectation if rng is None else rng.poisson(expectation)
-        active = counts > 0
+        active = fit_support & (counts > 0)
         area = response_matrix[active]
         bkg = fit_background[active]
         observed = counts[active]
@@ -296,14 +302,14 @@ def prepare_broken_tail(case_label, exposure_months=24, *, power_law=False,
         primary, d_primary = thermal_weights(log_cutoff)
         secondary, d_secondary = tail_weights(tail_index, template)
         expectation = (
-            (1 + BG_STEP * background_shift) * fit_background
-            + response_matrix @ (thermal_scale * primary + tail_scale * secondary)
+            (1 + BG_STEP * background_shift) * supported_background
+            + supported_response @ (thermal_scale * primary + tail_scale * secondary)
         )
-        derivatives = response_matrix @ np.column_stack((
+        derivatives = supported_response @ np.column_stack((
             primary, thermal_scale * d_primary, secondary, tail_scale * d_secondary,
         ))
         jacobian = np.column_stack((
-            derivatives[:, :2], BG_STEP * fit_background, derivatives[:, 2:],
+            derivatives[:, :2], BG_STEP * supported_background, derivatives[:, 2:],
         ))
         # The singular values of J / sqrt(mu) give the inverse Poisson information
         # without finite-differencing the large absolute count likelihood.
@@ -352,20 +358,21 @@ def prepare_broken_tail(case_label, exposure_months=24, *, power_law=False,
         "thermal_flux": thermal_flux, "reference_tail_flux": reference_tail_flux,
         "nominal_counts": background_counts + thermal_counts,
         "response_matrix": response_matrix, "fit_background": fit_background,
-        "raw_background": background_counts, "bg_step": BG_STEP, "ei_edges": ei_edges,
+        "raw_background": background_counts, "fit_support": fit_support,
+        "bg_step": BG_STEP, "ei_edges": ei_edges,
         "fit": fit,
         "band": lambda result, energies: spectral_band(result, template, energies),
     }
 
 
-def scan_poisson_group(analysis, case_label, anchor, n_trials, seed, grid=None):
+def scan_poisson_group(analysis, case_label, anchor, n_trials, seed, grid=None, *, output_directory=None):
     """Fit draws at one fraction and evaluate Poisson weights at neighboring fractions."""
     template = analysis["template"]
     counts_per_scale = template["counts"]
     scale_per_odds = analysis["thermal_flux"] / analysis["reference_tail_flux"]
     anchor_scale = scale_per_odds * anchor / (1 - anchor)
     mean = analysis["nominal_counts"] + anchor_scale * counts_per_scale
-    visible = counts_per_scale > 0
+    visible = (counts_per_scale > 0) & analysis["fit_support"]
     grid = np.arange(1, 1500, dtype=float) / 2000 if grid is None else np.asarray(grid)
     changes = scale_per_odds * grid / (1 - grid) - anchor_scale
     precision = np.sum(counts_per_scale[visible]**2 / mean[visible])
@@ -375,10 +382,13 @@ def scan_poisson_group(analysis, case_label, anchor, n_trials, seed, grid=None):
     kernel = np.log1p(
         (counts_per_scale[visible] / mean[visible])[:, None] * changes
     ).T.copy()
-    count_shift = changes * counts_per_scale.sum()
+    count_shift = changes * counts_per_scale[visible].sum()
 
-    SCAN_DIR.mkdir(parents=True, exist_ok=True)
-    filename = SCAN_DIR / f"case{case_label}_poisson_{anchor:.4f}_seed{seed}.npz"
+    if output_directory is None:
+        output_directory = SCAN_DIR if analysis["fit_support"].all() else SCAN_DIR / "PositiveBackground"
+    output_directory = Path(output_directory)
+    output_directory.mkdir(parents=True, exist_ok=True)
+    filename = output_directory / f"case{case_label}_poisson_{anchor:.4f}_seed{seed}.npz"
     statistics, log_weights = [], []
     if filename.is_file():
         with np.load(filename) as saved:
