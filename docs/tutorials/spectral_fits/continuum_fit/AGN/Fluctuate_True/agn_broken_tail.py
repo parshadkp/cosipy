@@ -29,7 +29,7 @@ from agn_fixed_case_sensitivity import (
     prepare_case,
 )
 
-PAPER_DIR = DEFAULT_OUTPUT_ROOT.parent
+PAPER_DIR = Path.home() / "Library/CloudStorage/OneDrive-ClemsonUniversity/Papers/AGN_Corona_EC_Revision1"
 TARGET_DELTA_TS = 16.0
 BREAK_KEV = 500.0
 BREAK_TAG = f"{BREAK_KEV / 1000:g}".replace(".", "p") + "MeV"

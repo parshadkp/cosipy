@@ -1,65 +1,47 @@
 # NGC 4151 manuscript runs
 
-Run the notebooks in their own directories with the `cosipy312` kernel and the
-COSIpy package from this worktree. For batch runs with the existing kernel,
-set `PYTHONPATH` to this worktree's root so it imports this checkout.
+Run each notebook in its own directory with the cosipy312 kernel and COSIpy
+from this worktree. Set PYTHONPATH to the worktree root for batch runs.
 
-The destination is `AGN_Corona_EC_Revision1` under the paper's OneDrive parent.
-The notebooks write figures under `plots/`, fit summaries under `fits/`, and
-new sensitivity data and checkpoints under `data/`.
+The Fluctuate_True notebooks generate the COSI counts and fit them in the same
+notebook. The joint fits use the original 60° DC4 background without smoothing,
+retain positive-background cells, and keep the BAT and NuSTAR data fixed. The
+global fits use threeML JointLikelihood with the masked COSI plugin and OGIPLike.
+The SEDs use COSI data and the joint fit supplies the spectral curves.
 
-## Broken-tail revision
+The counts FITS files, matching fit summaries, and ensemble scan records are
+written under
+COSI/Radio_Quiet_AGN/GammaRay/Paper_Models/Fluctuate_True/Rev_1
+in the OneDrive data folder. Outputs are grouped under case directories named
+like those in Sensitivity_Ensemble. Each case folder contains its matching FITS,
+fit summaries, and scan records. The FITS mask identifies the cells used in the
+model comparison. The scan records contain trial identifiers and likelihood statistics.
 
-1. In `Fluctuate_True`, run
-   `NGC4151_Paper_Plots_TH_NTH_BrokenPL_Fluctuate_True.ipynb`.
-   It uses a 0.5 MeV break, a fixed lower photon index of 1, and an injected
-   upper photon index of 2.8 for the two NGC 4151 thermal states. It fits
-   300 Poisson trials per scan anchor over the full 0.1–10 MeV band with
-   the upper photon index and tail normalization free. The output includes
-   the full-band injection fraction and flux density at the 200 keV pivot
-   for 50% power at the common ΔTS benchmark of 13.22. It also saves the
-   24-month and 3-month fit summaries and count histograms. The 24-month
-   paper figures overlay the two cutoff cases and include SED versions
-   using the fitted hybrid shape and default fixed-index power-law bins.
-   The SED plots hold the background fixed and retry unstable fits from
-   alternate starts.
-2. Run `NGC4151_Paper_Plots_Models.ipynb` from this directory. It reads the
-   two 24-month broken-tail manifests to update the Case 2 panels of the
-   four-panel injected spectra figure.
+The notebooks export PDF figures to the manuscript's plots folder in
+AGN_Corona_EC_Revision1.
 
-The broken-tail notebook is self-contained with respect to the older
-Case 2 sensitivity notebooks. Its scan groups are checkpointed under
-`data/Case2_Broken_PL_0p5MeV/`. If changing the exposure, response, injected
-shape, trial seeds, or fit prescription, use a separate checkpoint
-directory and run the corresponding simulations again.
+## Notebook runs
 
-## Other manuscript fits
+| Model | Notebook filename after NGC4151_Paper_Plots_ |
+| --- | --- |
+| 2A and 2B, smooth turnover | TH_NTH_Turnover_Joint_Fluctuate_True.ipynb |
+| Thermal cutoff states | TH_Fluctuate_True.ipynb and TH_Joint_Fluctuate_True.ipynb |
+| 1C and 1D, dim and bright | TH_Dim_Bright_Fluctuate_True.ipynb |
+| 2A and 2B, unbroken power law | TH_NTH_Fluctuate_True.ipynb |
+| 2A and 2B, broken power law | TH_NTH_BrokenPL_Fluctuate_True.ipynb |
+| 3A, hadronic | TH_NTH_Testagrossa_Fluctuate_True.ipynb |
 
-Run the listed notebooks in `Sensitivity_calculator` first if regenerating
-the underlying fixed-case realizations. The existing manuscript
-realizations can also be read from the previous ensemble directory.
-Then run the corresponding notebook in `Fluctuate_True`.
+The smooth turnover uses 0.8 MeV and an exponent of −3, with the saved
+Asimov thresholds as scan starting points. The scan uses 300 Poisson
+realizations per tested normalization and brackets a median joint ΔTS of 16.
+The hadronic injection keeps its original normalization and the summary
+reports its improvement over the single cutoff and simple power laws.
 
-| Models | Sensitivity notebook names after `PointSource_Sensitivity_AGN_` | Fit notebook names after `NGC4151_Paper_Plots_` |
-| --- | --- | --- |
-| Case 1A and 1B | `Case1_ec200.ipynb`, `Case1_ec1000.ipynb` | `TH_Fluctuate_True.ipynb`, `TH_Joint_Fluctuate_True.ipynb` |
-| Case 1C and 1D | `Case1_dim.ipynb`, `Case1_bright.ipynb` | `TH_Dim_Bright_Fluctuate_True.ipynb` |
-| Case 3A | `Case3_ec200.ipynb` | `TH_NTH_Testagrossa_Fluctuate_True.ipynb` |
+After the turnover notebook, run NGC4151_Paper_Plots_Models.ipynb here to
+load the 24-month injection fractions for the Case 2 spectra. The separate
+Asimov scan and detectability map stay deterministic and use the same
+background and joint fitting workflow.
 
-The Case 3A injection stays fixed. Its fit summary gives the likelihood
-improvement relative to both the cutoff and simple power laws. The
-ΔTS benchmark applies to the added-component comparison. Source-detection
-and individual SED bin criteria keep their existing definitions.
-
-For an unbroken Case 2 reference at 13.22, run
-`PointSource_Sensitivity_AGN_Case2_ec200.ipynb` and
-`PointSource_Sensitivity_AGN_Case2_ec1000.ipynb` first, followed by
-`NGC4151_Paper_Plots_TH_NTH_Fluctuate_True.ipynb`. Its output filenames
-identify the unbroken reference. NGC 1068's manuscript figures use the
-separate flux-based detectability calculation.
-
-To regenerate the NGC 1068 flux–TS inputs used by the detectability heatmaps,
-run `docs/tutorials/source_injector/Point_source_flux_significance_NGC1068_Asimov.ipynb`.
-It exports the energy-flux CSVs for 128 and 400 keV under `data/NGC1068_flux`.
-This is a source-detection statistic for a fixed spectrum and does not use
-the added-component benchmark.
+NGC 1068 uses the separate flux-based detectability calculation in
+docs/tutorials/source_injector/Point_source_flux_significance_NGC1068_Asimov.ipynb.
+Its scan tables go to Rev_1/NGC1068_flux.

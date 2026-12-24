@@ -52,7 +52,7 @@ DEFAULT_BACKGROUND_PATH = Path(
     "Total_DC4_BG_3months_binned_data_filtered_with_SAAcut_withSAAbck_"
     "NGC4151_60deg_fov_cut.hdf5"
 )
-DEFAULT_OUTPUT_ROOT = Path("/Users/parshadkp/Library/CloudStorage/OneDrive-ClemsonUniversity/Papers/AGN_Corona_EC_Revision1/data")
+DEFAULT_OUTPUT_ROOT = Path("/Users/parshadkp/Library/CloudStorage/OneDrive-ClemsonUniversity/COSI/Radio_Quiet_AGN/GammaRay/Paper_Models/Fluctuate_True/Rev_1")
 
 
 def _histogram_values(histogram):
